@@ -31,7 +31,9 @@ from src.core.context import reset_request_id, set_request_id
 from src.core.exceptions import (
     AppException,
     ConversationNotFoundException,
+    DocumentDeletionFailedException,
     DocumentNotFoundException,
+    DuplicateDocumentException,
     EmptyFileException,
     FileTooLargeException,
     InactiveUserException,
@@ -41,6 +43,7 @@ from src.core.exceptions import (
     LLMException,
     PromptInjectionException,
     TokenExpiredException,
+    TokenExpiredException,
     UnsupportedFileTypeException,
     UserAlreadyExistsException,
     UserNotFoundException,
@@ -48,7 +51,14 @@ from src.core.exceptions import (
 from src.core.health import get_health_checker
 from src.core.logging import setup_logging
 from src.core.metrics import http_requests_in_flight, metrics_payload, normalize_path, record_request
-from src.core.rate_limiter import get_rate_limiter
+from src.core.rate_limiter import (
+    IP_KEYED_BUCKETS,
+    client_ip,
+    close_rate_limiter,
+    get_rate_limiter,
+    rate_limit_bucket,
+)
+from src.core.security import TokenType, decode_token
 
 setup_logging()
 logger = logging.getLogger("second_brain")
@@ -93,6 +103,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         stop_worker_pool()
     # RQ workers are separate processes; nothing to shut down here.
 
+    await close_rate_limiter()
     if settings.REDIS_ENABLED:
         from src.core.redis_client import close_redis
 
@@ -174,21 +185,18 @@ def _register_middleware(app: FastAPI) -> None:
         if path in _RATE_LIMIT_EXEMPT_PATHS:
             return await call_next(request)
 
-        client_id = _client_identity(request)
-        is_login = path.startswith(f"{settings.API_V1_PREFIX}/auth/")
-        if not get_rate_limiter().check(client_id, login=is_login):
-            retry_after = (
-                settings.RATE_LIMIT_LOGIN_WINDOW_SECONDS if is_login
-                else settings.RATE_LIMIT_DEFAULT_WINDOW_SECONDS
-            )
+        bucket = rate_limit_bucket(request.method, path)
+        client_id = _client_identity(request, per_user=bucket not in IP_KEYED_BUCKETS)
+        decision = await get_rate_limiter().check(bucket, client_id)
+        if not decision.allowed:
             logger.warning(
-                "Rate limit exceeded for client=%s path=%s", client_id, path,
-                extra={"client": client_id, "path": path},
+                "Rate limit exceeded bucket=%s client=%s path=%s", bucket, client_id, path,
+                extra={"bucket": bucket, "client": client_id, "path": path},
             )
             return JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content={"detail": "Too many requests. Please slow down and try again."},
-                headers={"Retry-After": str(retry_after)},
+                headers={"Retry-After": str(decision.retry_after)},
             )
         return await call_next(request)
 
@@ -267,15 +275,16 @@ def _resolve_request_id(request: Request) -> str:
     return str(uuid4())
 
 
-def _client_identity(request: Request) -> str:
-    """Best-effort client identity for rate limiting."""
-    for header_name in settings.RATE_LIMIT_TRUSTED_HEADERS:
-        value = request.headers.get(header_name)
-        if value:
-            return value.split(",", 1)[0].strip()
-    if request.client is not None:
-        return request.client.host
-    return "unknown"
+def _client_identity(request: Request, *, per_user: bool) -> str:
+    """Rate-limit identity: user id from a valid Bearer access token (per_user), else proxy-aware IP."""
+    if per_user:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and token:
+            try:
+                return f"u:{decode_token(token, TokenType.ACCESS)['sub']}"
+            except (InvalidTokenException, TokenExpiredException):
+                pass
+    return f"ip:{client_ip(request)}"
 
 
 def _register_exception_handlers(app: FastAPI) -> None:
@@ -320,6 +329,14 @@ def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(DocumentNotFoundException)
     async def document_not_found_handler(request: Request, exc: DocumentNotFoundException):
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": exc.message})
+
+    @app.exception_handler(DuplicateDocumentException)
+    async def duplicate_document_handler(request: Request, exc: DuplicateDocumentException):
+        return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": exc.message})
+
+    @app.exception_handler(DocumentDeletionFailedException)
+    async def document_deletion_failed_handler(request: Request, exc: DocumentDeletionFailedException):
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": exc.message})
 
     @app.exception_handler(ConversationNotFoundException)
     async def conversation_not_found_handler(request: Request, exc: ConversationNotFoundException):

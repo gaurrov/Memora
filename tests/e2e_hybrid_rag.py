@@ -3,7 +3,8 @@
 End-to-end verification of the HYBRID CONVERSATIONAL RAG system.
 
 Runs against a LIVE server (default http://localhost:8000) and verifies the
-12 acceptance tests: routing behaviour (CHAT vs DOCUMENT), Qdrant/embedding
+12 acceptance tests: routing behaviour (small-talk skips retrieval; other messages
+are searched and answered from documents or as CHAT), Qdrant/embedding
 call counts (scraped from /metrics), streaming, isolation (IDOR),
 persistence, and error handling.
 
@@ -360,7 +361,7 @@ with Meter() as m:
     dt = time.perf_counter() - t0
 lat_chat.append(dt)
 docker_answer = (body or {}).get("answer", "")
-mok, unk = mcheck(m, qdrant=0, embed=0)
+mok, unk = mcheck(m, qdrant=1, embed=1)  # retrieve_always: searched, nothing relevant -> CHAT
 ok = status == 200 and len(docker_answer) > 20 and (body or {}).get("sources") == [] and mok
 record("TEST3.chat-general-knowledge", ok,
        f"status={status}, qdrant={m.qdrant_search}, embed={m.embeddings}, ans_len={len(docker_answer)}, {dt:.2f}s"
@@ -394,8 +395,8 @@ with Meter() as m:
 lat_chat.append(dt)
 cqrs_answer = (body or {}).get("answer", "")
 conv_t5 = (body or {}).get("conversation_id")
-mok, unk = mcheck(m, qdrant=0, embed=0)
-ok1 = status == 200 and len(cqrs_answer) > 10 and (body or {}).get("sources") == [] and mok
+mok, unk = mcheck(m, qdrant=1, embed=1)  # retrieve_always: searched; CHAT reply if nothing relevant
+ok1 = status == 200 and len(cqrs_answer) > 10 and mok
 record("TEST5a.chat-what-is-cqrs", ok1,
        f"status={status}, qdrant={m.qdrant_search}, {dt:.2f}s"
        + (f", METRICS_UNVERIFIABLE={unk}" if unk else ""))

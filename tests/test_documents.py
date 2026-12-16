@@ -149,7 +149,7 @@ class TestListAndGet:
 
         _upload_txt(client, headers_a, filename="a_doc.txt")
         _upload_txt(client, headers_b, filename="b_doc.txt")
-        _upload_txt(client, headers_b, filename="b_doc2.txt")
+        _upload_txt(client, headers_b, content=b"A different note.", filename="b_doc2.txt")
 
         response_a = client.get(f"{API_PREFIX}/documents", headers=headers_a)
         response_b = client.get(f"{API_PREFIX}/documents", headers=headers_b)
@@ -264,3 +264,77 @@ class TestUploadContentValidation:
         )
         assert response.status_code == 202
         assert response.json()["file_type"] == "html"
+
+
+class TestDuplicateUploadAndDelete:
+    @pytest.fixture
+    def upload_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+        return tmp_path
+
+    def test_same_user_duplicate_returns_409_with_existing_id_and_no_orphan(self, client, upload_dir):
+        headers = _register_and_login(client, email="dup@example.com", username="dup_user")
+        first = _upload_txt(client, headers, content=b"identical bytes", filename="one.txt")
+        assert first.status_code == 202
+
+        second = _upload_txt(client, headers, content=b"identical bytes", filename="two.txt")
+
+        assert second.status_code == 409
+        assert first.json()["id"] in second.json()["detail"]
+        # Only the first document's {user}/{doc}/ directory may exist.
+        assert len(list(upload_dir.glob("*/*"))) == 1
+
+    def test_same_file_by_two_users_is_allowed(self, client, upload_dir):
+        headers_a = _register_and_login(client, email="ta@example.com", username="tenant_a")
+        headers_b = _register_and_login(client, email="tb@example.com", username="tenant_b")
+
+        assert _upload_txt(client, headers_a, content=b"shared text").status_code == 202
+        assert _upload_txt(client, headers_b, content=b"shared text").status_code == 202
+
+    def test_delete_removes_row_and_hides_it(self, client, upload_dir):
+        headers = _register_and_login(client, email="del@example.com", username="del_user")
+        doc_id = _upload_txt(client, headers, content=b"to delete").json()["id"]
+
+        assert client.delete(f"{API_PREFIX}/documents/{doc_id}", headers=headers).status_code == 204
+        assert client.get(f"{API_PREFIX}/documents/{doc_id}", headers=headers).status_code == 404
+        assert client.get(f"{API_PREFIX}/documents/{doc_id}/status", headers=headers).status_code == 404
+
+    def test_deleting_documents_are_hidden_from_get_and_list(self, client, db_session, upload_dir):
+        import uuid as _uuid
+
+        from src.core.constants import ProcessingStatus
+        from src.models.document_model import Document
+
+        headers = _register_and_login(client, email="hide@example.com", username="hide_user")
+        doc_id = _upload_txt(client, headers, content=b"stuck in deleting").json()["id"]
+        db_session.get(Document, _uuid.UUID(doc_id)).processing_status = ProcessingStatus.DELETING
+        db_session.commit()
+
+        assert client.get(f"{API_PREFIX}/documents/{doc_id}", headers=headers).status_code == 404
+        listing = client.get(f"{API_PREFIX}/documents", headers=headers).json()
+        assert listing["total"] == 0
+
+    def test_failed_vector_delete_leaves_row_deleting_and_is_retryable(
+        self, client, db_session, upload_dir, monkeypatch
+    ):
+        from src.core.constants import ProcessingStatus
+        from src.models.document_model import Document
+        import uuid as _uuid
+
+        headers = _register_and_login(client, email="retry@example.com", username="retry_user")
+        doc_id = _upload_txt(client, headers, content=b"flaky delete").json()["id"]
+
+        class _BrokenVectors:
+            def delete_by_document(self, document_id, user_id):
+                raise ConnectionError("qdrant down")
+
+        monkeypatch.setattr(document_service_module, "VectorRepository", lambda client: _BrokenVectors())
+        failed = client.delete(f"{API_PREFIX}/documents/{doc_id}", headers=headers)
+        assert failed.status_code == 503
+        db_session.expire_all()
+        assert db_session.get(Document, _uuid.UUID(doc_id)).processing_status == ProcessingStatus.DELETING
+        assert client.get(f"{API_PREFIX}/documents", headers=headers).json()["total"] == 0
+
+        monkeypatch.setattr(document_service_module, "VectorRepository", lambda client: _NoOpVectorRepository())
+        assert client.delete(f"{API_PREFIX}/documents/{doc_id}", headers=headers).status_code == 204
+        assert db_session.get(Document, _uuid.UUID(doc_id)) is None

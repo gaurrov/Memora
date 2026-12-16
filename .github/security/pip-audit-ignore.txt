@@ -1,0 +1,3 @@
+# pip-audit ignore list (read by .github/workflows/ci.yml, security job).
+# One advisory ID per line; only the first token is used. Each entry needs a reason and an expiry:
+#   GHSA-xxxx-xxxx-xxxx  # <package>==<version>: why accepted, until YYYY-MM-DD

@@ -28,7 +28,10 @@ export function AssistantMessage({
   const empty = !message.content
 
   return (
-    <div className="group/assistant flex animate-in gap-3 fade-in slide-in-from-bottom-2 duration-300">
+    <div
+      data-answer
+      className="group/assistant flex animate-in gap-3 fade-in slide-in-from-bottom-2 duration-300"
+    >
       <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
         <Brain className="size-3.5" />
       </span>

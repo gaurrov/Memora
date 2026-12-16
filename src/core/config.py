@@ -16,7 +16,7 @@ import logging
 from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _APP_ENVIRONMENTS = {"development", "staging", "production", "test"}
@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    # Replaying a just-rotated refresh token inside this window returns 401 without
+    # revoking the family (absorbs double-fired refreshes); 0 disables the grace.
+    REFRESH_REUSE_GRACE_SECONDS: int = 10
+    # The refresh token is also mirrored into an HttpOnly cookie for browser clients.
+    AUTH_REFRESH_COOKIE_NAME: str = "memora_refresh_token"
+    AUTH_COOKIE_SECURE: bool = True
     MAX_FAILED_LOGIN_ATTEMPTS: int = 5
     ACCOUNT_LOCK_MINUTES: int = 15
 
@@ -94,11 +100,15 @@ class Settings(BaseSettings):
     RATE_LIMIT_DEFAULT_WINDOW_SECONDS: int = 60
     RATE_LIMIT_LOGIN_LIMIT: int = 10
     RATE_LIMIT_LOGIN_WINDOW_SECONDS: int = 60
+    RATE_LIMIT_REFRESH_LIMIT: int = 30
+    RATE_LIMIT_CHAT_LIMIT: int = 30
+    RATE_LIMIT_UPLOAD_LIMIT: int = 20
     RATE_LIMIT_STRATEGY: Literal["fixed_window"] = "fixed_window"
-    # Headers (e.g. "X-Forwarded-For") used to derive the client identity
-    # when running behind a trusted reverse proxy. Only the first value is
-    # used. Empty by default => falls back to the direct peer address.
-    RATE_LIMIT_TRUSTED_HEADERS: list[str] = []
+    # Number of trusted reverse proxies in front of the app. 0 => identity is the
+    # socket peer (ignore X-Forwarded-For). N => identity is the Nth-from-right
+    # X-Forwarded-For entry. Replaces the removed RATE_LIMIT_TRUSTED_HEADERS,
+    # which trusted the spoofable left-most header value.
+    RATE_LIMIT_TRUSTED_PROXY_COUNT: int = 0
 
     # --- Retry / resilience ---
     RETRY_MAX_ATTEMPTS: int = 3
@@ -122,12 +132,27 @@ class Settings(BaseSettings):
     QDRANT_UPSERT_BATCH_SIZE: int = 256
     # Per-call timeout for Qdrant REST/gRPC operations.
     QDRANT_TIMEOUT_SECONDS: float = 10.0
+    # Applied when a collection is CREATED (existing collections are not changed).
+    # TENANT_OPTIMIZED: HNSW payload_m=16, m=0 (per-tenant graphs; every search filters on user_id).
+    QDRANT_TENANT_OPTIMIZED: bool = True
+    # INT8 scalar quantization (quantile 0.99, vectors kept in RAM).
+    QDRANT_QUANTIZATION: bool = True
     # Use the Qdrant gRPC transport when available (lower overhead / better
     # throughput for large upserts). Requires QDRANT_GRPC_PORT to be open.
     QDRANT_GRPC_ENABLED: bool = False
     # How long app startup is willing to wait for Qdrant before continuing
     # (ingestion surfaces a clear error later if Qdrant is still down).
     STARTUP_QDRANT_TIMEOUT_SECONDS: float = 5.0
+    # Dense + sparse (BM25-style) hybrid collections fused with RRF. New
+    # collections only; legacy dense-only collections keep working.
+    HYBRID_SEARCH_ENABLED: bool = True
+    # Sparse-only hits (dense cosine below RETRIEVAL_SCORE_THRESHOLD) are kept only at or above this dense score.
+    HYBRID_SPARSE_ONLY_MIN_DENSE_SCORE: float = Field(default=0.40, ge=0.0, le=1.0)
+    # BM25 parameters for the sparse encoder (document-side term saturation
+    # and length normalization). avg_doc_length is in tokens.
+    SPARSE_BM25_K1: float = 1.2
+    SPARSE_BM25_B: float = 0.75
+    SPARSE_AVG_DOC_LENGTH: float = 120.0
 
     # --- Embeddings ---
     EMBEDDING_MODEL_NAME: str = "BAAI/bge-base-en-v1.5"
@@ -164,9 +189,19 @@ class Settings(BaseSettings):
     # changes.
     RETRIEVAL_TOP_K: int = 8
     RETRIEVAL_SCORE_THRESHOLD: float = 0.46
+    # "retrieve_always": search for every non-small-talk message; answer from
+    # documents when something is relevant, otherwise reply as chat (no sources).
+    # "heuristic": retrieve only on explicit document signals (legacy behaviour).
+    ROUTING_MODE: Literal["retrieve_always", "heuristic"] = "retrieve_always"
     RERANK_ENABLED: bool = False
     RERANK_MODEL_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     RERANK_TOP_K: int = 4
+    # When reranking: fetch RERANK_CANDIDATES from Qdrant above a low cosine
+    # floor, rerank with the cross-encoder (sigmoid score in 0..1), then keep
+    # results scoring >= RERANK_SCORE_THRESHOLD (top RERANK_TOP_K).
+    RERANK_CANDIDATES: int = 40
+    RERANK_CANDIDATE_SCORE_FLOOR: float = 0.2
+    RERANK_SCORE_THRESHOLD: float = 0.3
 
     # --- Context compression ---
     CONTEXT_MAX_CHARACTERS: int = 6000
@@ -180,6 +215,12 @@ class Settings(BaseSettings):
     # rough 4-chars-per-token ratio is used; set to 0 to disable.
     CONVERSATION_HISTORY_MAX_CHARACTERS: int = 4000
     MAX_QUESTION_LENGTH: int = 2000
+
+    # --- History-aware query rewriting (retrieval only; the answer uses the original question) ---
+    QUERY_REWRITE_ENABLED: bool = True
+    QUERY_REWRITE_MODEL: str = "llama-3.1-8b-instant"
+    QUERY_REWRITE_TIMEOUT_SECONDS: float = 4.0
+    QUERY_REWRITE_MAX_TOKENS: int = 64
 
     # --- RAG answer cache (Redis-backed, optional) ---
     # Short-TTL cache of (user, question) -> answer+sources. Disabled by
@@ -248,7 +289,8 @@ class Settings(BaseSettings):
                     "JWT_SECRET_KEY must be at least 32 characters in production. "
                     "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(64))\""
                 )
-            if value in ("CHANGE_THIS_TO_A_LONG_RANDOM_SECRET", "change_me", "test-secret-key-for-ci-only"):
+            if value in ("CHANGE_THIS_TO_A_LONG_RANDOM_SECRET", "change_me", "test-secret-key-for-ci-only",
+                         "test-secret-key-for-ci-only-not-for-production"):
                 raise ValueError("JWT_SECRET_KEY must not use a known default value in production.")
         return value
 
@@ -305,6 +347,27 @@ class Settings(BaseSettings):
     def _validate_score_threshold(cls, value: float) -> float:
         if not -1.0 <= value <= 1.0:
             raise ValueError(f"RETRIEVAL_SCORE_THRESHOLD must be in [-1, 1], got {value}.")
+        return value
+
+    @field_validator("RERANK_CANDIDATE_SCORE_FLOOR")
+    @classmethod
+    def _validate_rerank_candidate_floor(cls, value: float) -> float:
+        if not -1.0 <= value <= 1.0:
+            raise ValueError(f"RERANK_CANDIDATE_SCORE_FLOOR must be in [-1, 1], got {value}.")
+        return value
+
+    @field_validator("RERANK_SCORE_THRESHOLD")
+    @classmethod
+    def _validate_rerank_score_threshold(cls, value: float) -> float:
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"RERANK_SCORE_THRESHOLD must be in [0, 1], got {value}.")
+        return value
+
+    @field_validator("RERANK_CANDIDATES")
+    @classmethod
+    def _validate_rerank_candidates(cls, value: int) -> int:
+        if not 1 <= value <= 500:
+            raise ValueError(f"RERANK_CANDIDATES must be in [1, 500], got {value}.")
         return value
 
     @field_validator("RETRY_MAX_ATTEMPTS", "WORKER_CONCURRENCY", "WORKER_QUEUE_MAXSIZE")

@@ -1,8 +1,8 @@
 """
 Document service — the use-case layer for document management.
 
-Handles the upload flow (validate -> store file -> create DB row with
-status PENDING). Processing (extract/chunk/embed/store vectors) is
+Handles the upload flow (validate -> store file -> dedupe -> create DB row
+with status PENDING). Processing (extract/chunk/embed/store vectors) is
 dispatched via a `dispatch_processing` callable injected at construction
 time — this keeps the service decoupled from FastAPI's BackgroundTasks
 and makes swapping to Celery/RQ a one-line change. Every method that
@@ -10,6 +10,7 @@ touches an existing document requires `user_id` and delegates to
 `DocumentRepository.get_by_id_for_user`, so ownership is enforced before
 any read, status check, or delete can proceed.
 """
+import hashlib
 import logging
 import uuid
 from collections.abc import Callable
@@ -19,7 +20,12 @@ from typing import Any
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
 
-from src.core.exceptions import DocumentNotFoundException
+from src.core.constants import ProcessingStatus
+from src.core.exceptions import (
+    DocumentDeletionFailedException,
+    DocumentNotFoundException,
+    DuplicateDocumentException,
+)
 from src.models.document_model import Document
 from src.repositories.document_repository import DocumentRepository
 from src.repositories.vector_repository import VectorRepository
@@ -42,9 +48,14 @@ class DocumentService:
 
     async def upload(self, file: UploadFile, user_id: uuid.UUID) -> Document:
         """
-        Validate -> store on disk -> create Document row (PENDING).
-        Returns immediately after the DB row is created; processing is
-        dispatched via the injected callback if one was provided.
+        Validate -> store on disk -> reject duplicates -> create Document row
+        (PENDING). Returns immediately after the DB row is created; processing
+        is dispatched via the injected callback if one was provided.
+
+        Duplicate detection is per user: the same user cannot have two active
+        (non-failed, non-deleting) documents with the same SHA-256. The check
+        is not atomic with the insert, so two identical concurrent uploads by
+        the same user can both pass; a partial unique index would close that.
         """
         file_type = validate_file_type(file.filename, file.content_type)
 
@@ -53,6 +64,10 @@ class DocumentService:
         try:
             bytes_written = await save_upload_file(file, storage_path)
             validate_magic_bytes(storage_path, file_type)
+            content_sha256 = _sha256_of_file(storage_path)
+            existing = self.document_repository.find_active_by_hash(user_id, content_sha256)
+            if existing is not None:
+                raise DuplicateDocumentException(str(existing.id))
         except Exception:
             # Remove the whole {user_id}/{document_id}/ directory, not just the
             # file: save_upload_file only unlinks the file it wrote.
@@ -66,6 +81,7 @@ class DocumentService:
             file_type=file_type,
             file_path=str(storage_path),
             file_size_bytes=bytes_written,
+            content_sha256=content_sha256,
         )
         document = self.document_repository.create(document)
 
@@ -82,7 +98,7 @@ class DocumentService:
 
     def get_document(self, document_id: uuid.UUID, user_id: uuid.UUID) -> Document:
         document = self.document_repository.get_by_id_for_user(document_id, user_id)
-        if document is None:
+        if document is None or document.processing_status == ProcessingStatus.DELETING:
             raise DocumentNotFoundException()
         return document
 
@@ -93,23 +109,42 @@ class DocumentService:
 
     def delete_document(self, document_id: uuid.UUID, user_id: uuid.UUID) -> None:
         """
-        Deletes the document's DB row, its vectors in Qdrant, and its
-        file(s) on disk. All three deletions are scoped to (document_id,
-        user_id) so a user can only ever delete their own data.
+        Ordered, retryable delete:
+
+          1. Mark the row DELETING and commit. This hides it from reads and
+             fences ingestion (its conditional writes stop matching).
+          2. Delete vectors, then files. Any failure raises
+             DocumentDeletionFailedException and leaves the row DELETING; the
+             client retries DELETE, which re-runs steps 2-3 (both idempotent).
+          3. Delete the row.
+
+        Failing closed (row stays hidden in DELETING) avoids the half state
+        of a visible document whose vectors are already gone. Stuck DELETING
+        rows from a crash in step 2 are re-deleted on the next DELETE call.
         """
-        document = self.get_document(document_id, user_id)  # raises if not owned by this user
+        # Not get_document(): that hides DELETING rows, but a retry must still reach them.
+        document = self.document_repository.get_by_id_for_user(document_id, user_id)
+        if document is None:
+            raise DocumentNotFoundException()
 
-        vector_repository = VectorRepository(get_qdrant_client())
-        vector_repository.delete_by_document(document_id=document.id, user_id=user_id)
+        doc_dir = Path(document.file_path).parent  # capture before commit expires the instance
+        self.document_repository.mark_deleting(document)
 
-        delete_document_directory(user_id=user_id, document_id=document.id)
+        try:
+            VectorRepository(get_qdrant_client()).delete_by_document(document_id=document_id, user_id=user_id)
+            delete_document_directory(user_id=user_id, document_id=document_id)
+            # delete_document_directory is best-effort (ignore_errors); verify the directory is gone.
+            if doc_dir.exists():
+                raise OSError(f"document directory still exists: {doc_dir}")
+        except Exception as exc:  # noqa: BLE001 - any side-effect failure must keep the row DELETING
+            logger.exception("Delete of document %s incomplete; row left DELETING for retry", document_id)
+            raise DocumentDeletionFailedException() from exc
 
-        deleted = self.document_repository.delete_for_user(document_id, user_id)
-        if not deleted:
-            # Should be unreachable: get_document() above already confirmed
-            # ownership. Logged defensively in case of a concurrent delete
-            # racing this request between the two calls.
-            logger.warning(
-                "delete_for_user found no row for document=%s user=%s after get_document succeeded",
-                document_id, user_id,
-            )
+        if not self.document_repository.delete_for_user(document_id, user_id):
+            # Only reachable if a concurrent delete already removed the row.
+            logger.warning("Document %s row already gone at final delete step", document_id)
+
+
+def _sha256_of_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()

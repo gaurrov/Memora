@@ -21,6 +21,9 @@ class ProcessingStatus(str, Enum):
     PROCESSING = "processing"
     COMPLETED = "completed"
     FAILED = "failed"
+    # Set by DocumentService.delete_document before any side effects. Hidden
+    # from list/get and never overwritten by ingestion.
+    DELETING = "deleting"
 
 
 class MessageRole(str, Enum):

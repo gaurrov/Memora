@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import delete, update
 
 from src.core.constants import FileType, ProcessingStatus
 from src.core.exceptions import DocumentProcessingException, TextExtractionException
@@ -221,6 +222,7 @@ class TestProcessDocumentTask:
         test_file = _TEST_DIR / f"setup_{uuid.uuid4().hex[:8]}.txt"
         test_file.write_text("Content for setup failure. " * 10)
         doc = _create_document(db, file_path=str(test_file))
+        doc_id = doc.id  # captured: the task closes the shared session, detaching `doc`
         unreachable = ConnectionError("qdrant unreachable")
 
         with (
@@ -229,10 +231,99 @@ class TestProcessDocumentTask:
             patch("src.services.ingestion_service.ensure_collection"),
             patch(f"src.services.ingestion_service.{failing_target}", side_effect=unreachable),
         ):
-            process_document_task(doc.id)
+            process_document_task(doc_id)
 
         # process_document_task closes the shared session, so re-fetch by id.
-        row = db.get(Document, doc.id)
+        row = db.get(Document, doc_id)
         assert row.processing_status == ProcessingStatus.FAILED
         assert row.chunk_count == 0
         assert "qdrant unreachable" in row.error_message
+
+
+class TestIdempotentAndDeleteSafeIngestion:
+    @staticmethod
+    def _new_doc(db):
+        _TEST_DIR.mkdir(parents=True, exist_ok=True)
+        test_file = _TEST_DIR / f"idem_{uuid.uuid4().hex[:8]}.txt"
+        test_file.write_text("Content for idempotency tests. " * 10)
+        return _create_document(db, file_path=str(test_file))
+
+    def test_previous_points_deleted_before_upsert_scoped_by_user(
+        self, db, ingestion_service, mock_vector_repository
+    ):
+        doc = self._new_doc(db)
+        doc_id, user_id = doc.id, doc.user_id
+
+        ingestion_service.process_document(doc)
+
+        mock_vector_repository.delete_by_document.assert_called_once_with(
+            document_id=doc_id, user_id=user_id
+        )
+        order = [c[0] for c in mock_vector_repository.mock_calls if c[0] in ("delete_by_document", "upsert_chunks")]
+        assert order == ["delete_by_document", "upsert_chunks"]
+
+    def test_aborts_when_marked_deleting_mid_run(
+        self, db, ingestion_service, mock_vector_repository, mock_embedding_service
+    ):
+        doc = self._new_doc(db)
+        doc_id = doc.id
+
+        def _flip_to_deleting(texts):
+            db.execute(update(Document).where(Document.id == doc_id).values(processing_status=ProcessingStatus.DELETING))
+            db.commit()
+            return [[0.1] * 384] * len(texts)
+
+        mock_embedding_service.embed_documents.side_effect = _flip_to_deleting
+        ingestion_service.process_document(doc)
+
+        mock_vector_repository.upsert_chunks.assert_not_called()
+        assert db.get(Document, doc_id).processing_status == ProcessingStatus.DELETING
+
+    def test_aborts_when_row_removed_mid_run(
+        self, db, ingestion_service, mock_vector_repository, mock_embedding_service
+    ):
+        doc = self._new_doc(db)
+
+        def _remove_row(texts):
+            db.execute(delete(Document).where(Document.id == doc.id))
+            db.commit()
+            return [[0.1] * 384] * len(texts)
+
+        mock_embedding_service.embed_documents.side_effect = _remove_row
+        ingestion_service.process_document(doc)
+
+        mock_vector_repository.upsert_chunks.assert_not_called()
+
+    def test_vectors_written_after_delete_flip_are_purged_and_status_kept(
+        self, db, ingestion_service, mock_vector_repository
+    ):
+        doc = self._new_doc(db)
+        doc_id = doc.id
+
+        def _upsert_then_delete_races_in(**kwargs):
+            db.execute(update(Document).where(Document.id == doc_id).values(processing_status=ProcessingStatus.DELETING))
+            db.commit()
+            return 5
+
+        mock_vector_repository.upsert_chunks.side_effect = _upsert_then_delete_races_in
+        ingestion_service.process_document(doc)
+
+        assert mock_vector_repository.upsert_chunks.call_count == 1
+        assert mock_vector_repository.delete_by_document.call_count == 2  # pre-upsert cleanup + purge after abort
+        assert db.get(Document, doc_id).processing_status == ProcessingStatus.DELETING
+
+    def test_failure_does_not_overwrite_deleting(
+        self, db, ingestion_service, mock_embedding_service
+    ):
+        doc = self._new_doc(db)
+        doc_id = doc.id
+
+        def _flip_then_fail(texts):
+            db.execute(update(Document).where(Document.id == doc_id).values(processing_status=ProcessingStatus.DELETING))
+            db.commit()
+            raise RuntimeError("embedder exploded")
+
+        mock_embedding_service.embed_documents.side_effect = _flip_then_fail
+        ingestion_service.process_document(doc)
+
+        assert db.get(Document, doc_id).processing_status == ProcessingStatus.DELETING

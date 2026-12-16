@@ -1,0 +1,40 @@
+{"id": "f01", "type": "factual", "question": "How often are the internal gateway TLS certificates rotated?", "relevant": [{"doc": "runbook.md", "contains": "rotated every 90 days by cert-manager"}]}
+{"id": "f02", "type": "factual", "question": "What should I do if the payments queue backlog gets too big?", "relevant": [{"doc": "runbook.md", "contains": "kubectl rollout restart deployment/payments-worker"}]}
+{"id": "f03", "type": "factual", "question": "Should I manually promote the database replica when the primary goes down?", "relevant": [{"doc": "runbook.md", "contains": "Do not promote the replica manually"}]}
+{"id": "f04", "type": "factual", "question": "How quickly must a Severity 1 incident be acknowledged?", "relevant": [{"doc": "runbook.md", "contains": "Severity 1 incidents must be acknowledged within 5 minutes"}]}
+{"id": "f05", "type": "factual", "question": "What internal temperature should the lemon garlic chicken reach?", "relevant": [{"doc": "recipe.md", "contains": "reaches 74 C"}]}
+{"id": "f06", "type": "factual", "question": "When is the billing ledger cutover?", "relevant": [{"doc": "meeting_notes.md", "contains": "Cutover to the new billing ledger is scheduled for 2026-04-18"}]}
+{"id": "f07", "type": "factual", "question": "By what date does QA have to sign off the reconciliation report?", "relevant": [{"doc": "meeting_notes.md", "contains": "QA signs off the reconciliation report by 2026-04-10"}]}
+{"id": "f08", "type": "factual", "question": "What time can I check in at the Lisbon hotel?", "relevant": [{"doc": "itinerary.txt", "contains": "Check-in from 15:00"}]}
+{"id": "f09", "type": "factual", "question": "How much is the daily meal allowance outside the EU?", "relevant": [{"doc": "policy.md", "contains": "80 EUR outside the EU"}]}
+{"id": "f10", "type": "factual", "question": "Do I need an itemised receipt for a 20 euro expense?", "relevant": [{"doc": "policy.md", "contains": "For expenses below 25 EUR a card statement line is sufficient"}]}
+{"id": "f11", "type": "factual", "question": "Who approves a claim above 500 EUR?", "relevant": [{"doc": "policy.md", "contains": "Claims above 500 EUR also need the budget owner's signature"}]}
+{"id": "f12", "type": "factual", "question": "How fast do I have to revoke a leaked secret?", "relevant": [{"doc": "secrets_standard.txt", "contains": "revoke it within one hour"}]}
+{"id": "f13", "type": "factual", "question": "What was the root cause of the search latency spike on February 11?", "relevant": [{"doc": "postmortem.md", "contains": "held the Qdrant write lock"}]}
+{"id": "f14", "type": "factual", "question": "What are quiet hours for alerts?", "relevant": [{"doc": "glossary.md", "contains": "Quiet hours: 22:00 to 07:00 local time"}]}
+{"id": "f15", "type": "factual", "question": "How long does it take for VPN access to be granted to a new hire?", "relevant": [{"doc": "onboarding.md", "contains": "Access is granted within one business day"}]}
+{"id": "f16", "type": "factual", "question": "What ID do I need to bring to pick up my badge?", "relevant": [{"doc": "onboarding.md", "contains": "Bring a government-issued photo ID"}]}
+{"id": "f17", "type": "factual", "question": "What is a canary release?", "relevant": [{"doc": "glossary.md", "contains": "Canary: a small percentage of traffic"}]}
+{"id": "f18", "type": "factual", "question": "How often do service credentials have to be rotated?", "relevant": [{"doc": "secrets_standard.txt", "contains": "rotated every 60 days"}]}
+{"id": "k01", "type": "keyword", "question": "What does error ERR-4021 mean?", "relevant": [{"doc": "api_spec.md", "contains": "ERR-4021"}]}
+{"id": "k02", "type": "keyword", "question": "ERR-5003 response meaning", "relevant": [{"doc": "api_spec.md", "contains": "ERR-5003"}]}
+{"id": "k03", "type": "keyword", "question": "What is the confirmation number for LX-88213?", "relevant": [{"doc": "itinerary.txt", "contains": "Confirmation number LX-88213"}]}
+{"id": "k04", "type": "keyword", "question": "Which flight is TP 0458?", "relevant": [{"doc": "itinerary.txt", "contains": "TP 0458 departs Lisbon at 18:20"}]}
+{"id": "k05", "type": "keyword", "question": "Which signing key alias does the payments service use? svc-payments-kms-07", "relevant": [{"doc": "secrets_standard.txt", "contains": "svc-payments-kms-07"}]}
+{"id": "k06", "type": "keyword", "question": "What does make rotate-gateway-cert do?", "relevant": [{"doc": "runbook.md", "contains": "make rotate-gateway-cert"}]}
+{"id": "k07", "type": "keyword", "question": "Who is Priya Raman?", "relevant": [{"doc": "runbook.md", "contains": "The secondary on-call engineer is Priya Raman"}]}
+{"id": "k08", "type": "keyword", "question": "Which monastery is visited in Belem?", "relevant": [{"doc": "itinerary.txt", "contains": "visit the Jeronimos Monastery in Belem"}]}
+{"id": "p01", "type": "followup", "question": "And what about its rollback steps?", "relevant": [{"doc": "meeting_notes.md", "contains": "Tomas Berg to rehearse the rollback on staging"}]}
+{"id": "p02", "type": "followup", "question": "How long does the legacy export stay read-only after that date?", "relevant": [{"doc": "meeting_notes.md", "contains": "stays read-only until 2026-05-31"}]}
+{"id": "p03", "type": "followup", "question": "And how many of those replacement declarations am I allowed per year?", "relevant": [{"doc": "policy.md", "contains": "limited to two per calendar year"}]}
+{"id": "p04", "type": "followup", "question": "Does the same airport buffer apply to the return flight?", "relevant": [{"doc": "itinerary.txt", "contains": "Allow 90 minutes at the airport"}]}
+{"id": "u01", "type": "unanswerable", "question": "What is the stock price of Acme Corp today?", "relevant": []}
+{"id": "u02", "type": "unanswerable", "question": "Who won the 2018 World Cup?", "relevant": []}
+{"id": "u03", "type": "unanswerable", "question": "What is the wifi password for the Berlin office?", "relevant": []}
+{"id": "u04", "type": "unanswerable", "question": "How many vacation days do I get in my first year?", "relevant": []}
+{"id": "u05", "type": "unanswerable", "question": "Which airline has the cheapest fares to Tokyo?", "relevant": []}
+{"id": "u06", "type": "unanswerable", "question": "What is the capital of Australia?", "relevant": []}
+{"id": "s01", "type": "smalltalk", "question": "Hi there, how are you doing?", "relevant": []}
+{"id": "s02", "type": "smalltalk", "question": "Thanks, that was really helpful!", "relevant": []}
+{"id": "s03", "type": "smalltalk", "question": "Good morning!", "relevant": []}
+{"id": "s04", "type": "smalltalk", "question": "Tell me a joke.", "relevant": []}

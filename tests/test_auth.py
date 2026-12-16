@@ -2,12 +2,13 @@
 Integration tests for the authentication and profile endpoints, exercised
 through the FastAPI TestClient against an in-memory SQLite database.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
-from src.core.security import TokenType, create_access_token, decode_token
+from src.core.security import TokenType, create_access_token, decode_token, hash_token_identifier
 from src.core.config import settings
+from src.models.refresh_token_model import RefreshToken
 from src.models.user_model import User
 
 API_PREFIX = settings.API_V1_PREFIX
@@ -348,3 +349,138 @@ class TestLogout:
 
         assert client.post(f"{API_PREFIX}/auth/logout", headers=headers).status_code == 204
         assert client.post(f"{API_PREFIX}/auth/logout", headers=headers).status_code == 204
+
+
+def _login(client) -> dict:
+    client.post(f"{API_PREFIX}/auth/register", json=_register_payload())
+    response = client.post(
+        f"{API_PREFIX}/auth/login",
+        json={"email": "jane@example.com", "password": "StrongP@ss123"},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def _refresh(client, token: str):
+    return client.post(f"{API_PREFIX}/auth/refresh", json={"refresh_token": token})
+
+
+def _rows(db_session) -> list[RefreshToken]:
+    db_session.expire_all()
+    return list(db_session.execute(select(RefreshToken).order_by(RefreshToken.created_at)).scalars())
+
+
+def _family_of(db_session, token: str):
+    jti = decode_token(token, TokenType.REFRESH)["jti"]
+
+    row = db_session.execute(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token_identifier(jti))
+    ).scalar_one()
+    return row
+
+
+class TestRefreshTokenFamilies:
+    def test_login_starts_a_new_family(self, client, db_session):
+        first = _login(client)
+        client.post(
+            f"{API_PREFIX}/auth/login",
+            json={"email": "jane@example.com", "password": "StrongP@ss123"},
+        )
+        families = {row.family_id for row in _rows(db_session)}
+        assert len(families) == 2
+        assert _family_of(db_session, first["refresh_token"]).family_id is not None
+
+    def test_rotation_keeps_family_and_links_replacement(self, client, db_session):
+        tokens = _login(client)
+        old_row = _family_of(db_session, tokens["refresh_token"])
+        response = _refresh(client, tokens["refresh_token"])
+        assert response.status_code == 200
+        new_row = _family_of(db_session, response.json()["refresh_token"])
+        assert new_row.family_id == old_row.family_id
+        assert old_row.replaced_by_token_id == new_row.id
+        assert old_row.revoked_at is not None and new_row.revoked_at is None
+
+    def test_reuse_outside_grace_revokes_whole_family(self, client, db_session):
+        tokens = _login(client)
+        rotated = _refresh(client, tokens["refresh_token"]).json()["refresh_token"]
+
+        # Age the rotation past the grace window so the replay counts as reuse.
+        for row in _rows(db_session):
+            if row.revoked_at is not None:
+                row.revoked_at = row.revoked_at - timedelta(hours=1)
+        db_session.commit()
+
+        assert _refresh(client, tokens["refresh_token"]).status_code == 401
+        assert _refresh(client, rotated).status_code == 401
+        assert all(row.revoked_at is not None for row in _rows(db_session))
+
+    def test_reuse_within_grace_is_401_without_family_revocation(self, client):
+        tokens = _login(client)
+        rotated = _refresh(client, tokens["refresh_token"]).json()["refresh_token"]
+
+        assert _refresh(client, tokens["refresh_token"]).status_code == 401
+        assert _refresh(client, rotated).status_code == 200
+
+    def test_other_family_unaffected_by_reuse(self, client, db_session):
+        first = _login(client)
+        second = client.post(
+            f"{API_PREFIX}/auth/login",
+            json={"email": "jane@example.com", "password": "StrongP@ss123"},
+        ).json()
+        rotated = _refresh(client, first["refresh_token"]).json()["refresh_token"]
+        for row in _rows(db_session):
+            if row.revoked_at is not None:
+                row.revoked_at = row.revoked_at - timedelta(hours=1)
+        db_session.commit()
+
+        assert _refresh(client, first["refresh_token"]).status_code == 401
+        assert _refresh(client, second["refresh_token"]).status_code == 200
+        assert _refresh(client, rotated).status_code == 401
+
+
+class TestRefreshCookie:
+    def test_login_sets_hardened_refresh_cookie(self, client):
+        client.post(f"{API_PREFIX}/auth/register", json=_register_payload())
+        response = client.post(
+            f"{API_PREFIX}/auth/login",
+            json={"email": "jane@example.com", "password": "StrongP@ss123"},
+        )
+        cookie = next(
+            value
+            for value in response.headers.get_list("set-cookie")
+            if value.startswith(f"{settings.AUTH_REFRESH_COOKIE_NAME}=")
+        )
+        assert "HttpOnly" in cookie
+        assert "SameSite=strict" in cookie
+        assert "Secure" in cookie
+        assert f"Path={API_PREFIX}/auth" in cookie
+        assert f"Max-Age={int(timedelta(days=7).total_seconds())}" in cookie
+
+    def test_refresh_works_from_cookie_without_body(self, client, monkeypatch):
+        monkeypatch.setattr(settings, "AUTH_COOKIE_SECURE", False)
+        _login(client)
+        assert settings.AUTH_REFRESH_COOKIE_NAME in client.cookies
+
+        response = client.post(f"{API_PREFIX}/auth/refresh")
+        assert response.status_code == 200
+        assert response.json()["refresh_token"]
+
+    def test_refresh_without_body_or_cookie_is_401(self, client):
+        assert client.post(f"{API_PREFIX}/auth/refresh").status_code == 401
+
+    def test_logout_clears_cookie_and_revokes(self, client, monkeypatch):
+        monkeypatch.setattr(settings, "AUTH_COOKIE_SECURE", False)
+        tokens = _login(client)
+        response = client.post(
+            f"{API_PREFIX}/auth/logout",
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        )
+        assert response.status_code == 204
+        cleared = [
+            value
+            for value in response.headers.get_list("set-cookie")
+            if value.startswith(f"{settings.AUTH_REFRESH_COOKIE_NAME}=")
+        ]
+        assert cleared and "Max-Age=0" in cleared[0]
+        assert settings.AUTH_REFRESH_COOKIE_NAME not in client.cookies
+        assert _refresh(client, tokens["refresh_token"]).status_code == 401

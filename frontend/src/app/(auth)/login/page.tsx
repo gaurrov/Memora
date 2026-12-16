@@ -25,7 +25,7 @@ type LoginFormValues = z.infer<typeof loginSchema>
 
 export default function LoginPage() {
   const router = useRouter()
-  const setTokens = useAuthStore((state) => state.setTokens)
+  const setAccessToken = useAuthStore((state) => state.setAccessToken)
   const setUser = useAuthStore((state) => state.setUser)
 
   const [showPassword, setShowPassword] = useState(false)
@@ -44,9 +44,8 @@ export default function LoginPage() {
     setGlobalError(null)
     try {
       const response = await apiClient.post("/auth/login", data)
-      const { access_token, refresh_token } = response.data
-
-      setTokens(access_token, refresh_token)
+      // The refresh token arrives as an HttpOnly cookie; only the access token is kept, in memory.
+      setAccessToken(response.data.access_token)
 
       const profileResponse = await apiClient.get<User>("/users/profile")
       setUser(profileResponse.data)

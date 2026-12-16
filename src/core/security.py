@@ -1,6 +1,6 @@
 """
 Security primitives: password hashing (bcrypt) and JWT
-creation/validation (python-jose). No business logic lives here — this
+creation/validation (PyJWT). No business logic lives here — this
 module only deals with cryptographic concerns.
 """
 import hashlib
@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import bcrypt
-from jose import JWTError, jwt
+import jwt
 
 from src.core.config import settings
 from src.core.exceptions import InvalidTokenException, TokenExpiredException
@@ -127,18 +127,18 @@ def decode_token(token: str, expected_type: TokenType) -> dict:
     """
     Decode and validate a JWT. Raises InvalidTokenException /
     TokenExpiredException on any failure so callers don't need to know
-    about jose's internal exception types.
+    about PyJWT's internal exception types.
     """
     try:
         payload = jwt.decode(
             token,
             settings.JWT_SECRET_KEY,
             algorithms=[settings.JWT_ALGORITHM],
-            options={"require_exp": True, "require_iat": True, "require_sub": True},
+            options={"require": ["exp", "iat", "sub"]},
         )
     except jwt.ExpiredSignatureError:
         raise TokenExpiredException()
-    except JWTError:
+    except jwt.InvalidTokenError:
         raise InvalidTokenException()
 
     if payload.get("type") != expected_type.value:

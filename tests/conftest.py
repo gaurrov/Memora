@@ -13,8 +13,10 @@ from pathlib import Path
 
 collect_ignore = [str(Path(__file__).parent / "e2e_test.py")]
 
-os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-ci-only")
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-ci-only-not-for-production")
+# Opt-in: TEST_DATABASE_URL points the suite at a disposable real Postgres (CI postgres job).
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+os.environ.setdefault("DATABASE_URL", TEST_DATABASE_URL or "sqlite:///:memory:")
 os.environ.setdefault("UPLOAD_DIR", "storage/uploads")
 os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
 
@@ -50,11 +52,16 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture()
 def db_session():
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+    if TEST_DATABASE_URL:
+        engine = create_engine(TEST_DATABASE_URL, pool_pre_ping=True)
+    else:
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+    # Each test starts from a clean schema, even when a migration run left tables behind.
+    Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
@@ -64,6 +71,7 @@ def db_session():
     finally:
         session.close()
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
 
 
 @pytest.fixture()

@@ -19,14 +19,9 @@ def router():
 # ---------------------------------------------------------------------------
 
 class TestChatRoute:
-    """Messages that should always route to CHAT."""
+    """Non-document messages route to CHAT but stay retrieval candidates."""
 
     @pytest.mark.parametrize("message", [
-        "Hi",
-        "Hello",
-        "Hey",
-        "Thanks",
-        "How are you?",
         "What can you do?",
         "Tell me a joke",
         "What is Docker?",
@@ -36,14 +31,30 @@ class TestChatRoute:
         "Tell me about microservices",
         "Summarize the concept of REST",
         "What are the SOLID principles?",
+        "What is the refund policy?",
+        "Why?",
+    ])
+    def test_general_questions_route_to_chat_with_retrieval_candidate(self, router, message):
+        result = router.route(message)
+        assert result.route is Route.CHAT
+        assert result.explicit_document_reference is False
+        assert result.search_query == message
+
+    @pytest.mark.parametrize("message", [
+        "Hi",
+        "Hello",
+        "Hey",
+        "Thanks",
+        "How are you?",
         "good morning",
         "yo",
         "got it",
         "see you",
     ])
-    def test_general_knowledge_questions_route_to_chat(self, router, message):
+    def test_small_talk_skips_retrieval(self, router, message):
         result = router.route(message)
         assert result.route is Route.CHAT
+        assert result.explicit_document_reference is False
         assert result.search_query is None
 
     def test_empty_string_routes_to_chat(self, router):
@@ -53,11 +64,6 @@ class TestChatRoute:
 
     def test_whitespace_only_routes_to_chat(self, router):
         result = router.route("   ")
-        assert result.route is Route.CHAT
-        assert result.search_query is None
-
-    def test_pure_question_marks_route_to_chat(self, router):
-        result = router.route("Why?")
         assert result.route is Route.CHAT
         assert result.search_query is None
 
@@ -92,6 +98,7 @@ class TestDocumentRoute:
     def test_explicit_document_signals_route_to_document(self, router, message):
         result = router.route(message)
         assert result.route is Route.DOCUMENT
+        assert result.explicit_document_reference is True
         assert result.search_query is not None
         assert len(result.search_query) > 0
 
@@ -143,18 +150,21 @@ class TestHistoryAwareRouting:
         history = self._make_history(assistant_metadata=self._make_metadata())
         result = router.route("and Docker?", history=history)
         assert result.route is Route.DOCUMENT
+        assert result.explicit_document_reference is True
         assert result.search_query == "and Docker?"
 
     def test_bare_followup_no_metadata_routes_to_chat(self, router):
         history = self._make_history(assistant_metadata=None)
         result = router.route("and Docker?", history=history)
         assert result.route is Route.CHAT
+        assert result.explicit_document_reference is False
 
-    def test_explicit_question_always_routes_to_chat(self, router):
+    def test_explicit_question_routes_to_chat_candidate(self, router):
         history = self._make_history(assistant_metadata=self._make_metadata())
         result = router.route("What is Docker?", history=history)
         assert result.route is Route.CHAT
-        assert result.search_query is None
+        assert result.explicit_document_reference is False
+        assert result.search_query == "What is Docker?"
 
     def test_how_does_it_work_routes_to_chat(self, router):
         history = self._make_history(assistant_metadata=self._make_metadata())
@@ -208,6 +218,7 @@ class TestHistoryAwareRouting:
         ]
         result = router.route("the API?", history=history)
         assert result.route is Route.CHAT
+        assert result.explicit_document_reference is False
 
     def test_history_without_retrieval_metadata_attribute(self, router):
         """History turns without retrieval_metadata attribute are handled."""
@@ -263,7 +274,7 @@ class TestSearchQuerySanitization:
         assert result.route is Route.DOCUMENT
         assert len(result.search_query) <= 500
 
-    def test_chat_route_has_no_search_query(self, router):
+    def test_small_talk_has_no_search_query(self, router):
         result = router.route("Hi")
         assert result.search_query is None
 
@@ -279,6 +290,7 @@ class TestRoutingResult:
         result = RoutingResult(route=Route.CHAT)
         assert result.route == "chat"
         assert result.search_query is None
+        assert result.explicit_document_reference is False
 
     def test_document_result_fields(self):
         result = RoutingResult(route=Route.DOCUMENT, search_query="test query")

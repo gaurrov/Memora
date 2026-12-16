@@ -14,3 +14,4 @@ build/
 uploads/
 .benchmarks/
 .deps/
+.deps-*/

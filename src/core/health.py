@@ -11,7 +11,7 @@ not just a binary 200/503. Individual checks are isolated: one failing
 dependency can never crash the probe.
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import text
 
@@ -26,6 +26,13 @@ class ComponentHealth:
     ok: bool
     detail: str | None = None
     latency_ms: float = 0.0
+    meta: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        out: dict = {"ok": self.ok, "latency_ms": self.latency_ms, **self.meta}
+        if self.detail is not None:
+            out["detail"] = self.detail
+        return out
 
 
 class HealthChecker:
@@ -52,10 +59,7 @@ class HealthChecker:
             "app": settings.APP_NAME,
             "env": settings.APP_ENV,
             "components": {
-                check.name: {"ok": check.ok, "latency_ms": check.latency_ms}
-                if check.detail is None
-                else {"ok": check.ok, "detail": check.detail, "latency_ms": check.latency_ms}
-                for check in checks
+                check.name: check.as_dict() for check in checks
             },
         }
         ready = all(check.ok for check in checks if check.name in self._required_components)
@@ -78,11 +82,20 @@ class HealthChecker:
     def _check_qdrant(self) -> ComponentHealth:
         from src.vectorstore.qdrant_client import get_qdrant_client
 
+        from src.vectorstore.collection_manager import CollectionMismatchError, collection_status
+
         start = _now_ms()
         try:
             client = get_qdrant_client()
             client.get_collections()
-            return ComponentHealth("qdrant", True, latency_ms=_elapsed(start))
+            status = collection_status(client)
+            return ComponentHealth(
+                "qdrant", True, latency_ms=_elapsed(start),
+                meta={"dimension": status["dimension"], "points": status["points"]},
+            )
+        except CollectionMismatchError as exc:
+            logger.error("Qdrant collection incompatible with embedding config: %s", exc)
+            return ComponentHealth("qdrant", False, detail="collection dimension mismatch", latency_ms=_elapsed(start))
         except Exception as exc:  # noqa: BLE001 - probe must not raise
             logger.warning("Qdrant readiness probe failed: %s", exc)
             return ComponentHealth("qdrant", False, detail="connection failed", latency_ms=_elapsed(start))

@@ -128,3 +128,67 @@ class TestDocumentRepositoryStatus:
         )
         assert failed.processing_status == ProcessingStatus.FAILED
         assert failed.error_message == "parse error"
+
+
+class TestDeletingAndDuplicateLookup:
+    def test_list_hides_deleting_documents(self, db_session, document_repository):
+        user = _create_user(db_session, username="carol", email="carol@example.com")
+        visible = _create_document(db_session, user_id=user.id, filename="visible.txt")
+        hidden = _create_document(db_session, user_id=user.id, filename="hidden.txt")
+        document_repository.mark_deleting(hidden)
+
+        documents, total = document_repository.list_for_user(user.id)
+
+        assert total == 1
+        assert [d.id for d in documents] == [visible.id]
+
+    def test_conditional_status_write_never_overwrites_deleting(self, db_session, document_repository):
+        user = _create_user(db_session, username="dave", email="dave@example.com")
+        document = _create_document(db_session, user_id=user.id, filename="gone.txt")
+        document_repository.mark_deleting(document)
+
+        updated = document_repository.set_status_unless_deleting(
+            document.id, user.id, ProcessingStatus.COMPLETED, chunk_count=3
+        )
+
+        assert updated is False
+        assert document_repository.get_status_for_user(document.id, user.id) == ProcessingStatus.DELETING
+
+    def test_conditional_status_write_returns_false_for_missing_row(self, db_session, document_repository):
+        user = _create_user(db_session, username="erin", email="erin@example.com")
+
+        assert document_repository.set_status_unless_deleting(
+            uuid.uuid4(), user.id, ProcessingStatus.FAILED
+        ) is False
+
+    def test_status_read_is_none_for_other_user(self, db_session, document_repository):
+        owner = _create_user(db_session, username="frank", email="frank@example.com")
+        other = _create_user(db_session, username="gina", email="gina@example.com")
+        document = _create_document(db_session, user_id=owner.id, filename="f.txt")
+
+        assert document_repository.get_status_for_user(document.id, other.id) is None
+
+    def test_find_active_by_hash_ignores_failed_and_deleting_and_other_users(
+        self, db_session, document_repository
+    ):
+        owner = _create_user(db_session, username="hank", email="hank@example.com")
+        other = _create_user(db_session, username="ivy", email="ivy@example.com")
+        digest = "ab" * 32
+
+        failed = _create_document(db_session, user_id=owner.id, filename="failed.txt")
+        failed.content_sha256 = digest
+        failed.processing_status = ProcessingStatus.FAILED
+        db_session.commit()
+        assert document_repository.find_active_by_hash(owner.id, digest) is None
+
+        deleting = _create_document(db_session, user_id=owner.id, filename="deleting.txt")
+        deleting.content_sha256 = digest
+        db_session.commit()
+        document_repository.mark_deleting(deleting)
+        assert document_repository.find_active_by_hash(owner.id, digest) is None
+
+        active = _create_document(db_session, user_id=owner.id, filename="active.txt")
+        active.content_sha256 = digest
+        db_session.commit()
+        assert document_repository.find_active_by_hash(owner.id, digest).id == active.id
+        assert document_repository.find_active_by_hash(other.id, digest) is None

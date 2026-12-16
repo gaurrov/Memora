@@ -28,7 +28,8 @@ The practical effect:
     "good enough" for most use cases.
 
   * Enabled (``RERANK_ENABLED=true``):
-    Qdrant top-2K → reranker → top-K → compressor → LLM.  The extra
+    Qdrant RERANK_CANDIDATES → reranker → score ≥ RERANK_SCORE_THRESHOLD
+    → top-K → compressor → LLM.  The extra
     reranking step adds ~100-400 ms (proportional to 2K candidates on
     CPU with ``ms-marco-MiniLM-L-6-v2``), but the LLM receives
     strictly better context, which typically improves answer precision
@@ -45,7 +46,10 @@ Configuration
 -------------
 ``RERANK_ENABLED``       (bool, default false)  — master switch
 ``RERANK_MODEL_NAME``    (str)  — sentence-transformers cross-encoder
-``RETRIEVAL_TOP_K``      (int, default 8) — Qdrant candidate count
+``RETRIEVAL_TOP_K``      (int, default 8) — Qdrant candidate count when reranking is off
+``RERANK_CANDIDATES``    (int, default 40) — Qdrant candidates when reranking is on
+``RERANK_CANDIDATE_SCORE_FLOOR`` (float, default 0.2) — cosine floor for those candidates
+``RERANK_SCORE_THRESHOLD``       (float, default 0.3) — cross-encoder score cutoff
 ``RERANK_TOP_K``          (int, default 4) — final count after reranking
 
 When disabled, ``RETRIEVAL_TOP_K`` results pass through unchanged

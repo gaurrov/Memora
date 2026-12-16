@@ -6,6 +6,8 @@ delimiters, that context is labelled as data (the injection-defense
 envelope), that history is included, and that the system prompt carries
 the anti-hallucination and anti-injection rules.
 """
+import re
+
 from src.rag.chains.prompt_builder import (
     CONVERSATIONAL_SYSTEM_PROMPT,
     INSUFFICIENT_CONTEXT_RESPONSE,
@@ -47,8 +49,20 @@ class TestPromptStructure:
         prompt = builder.format_user_prompt("How do I deploy?", _context(_chunk()))
         assert "<context>" in prompt
         assert "</context>" in prompt
-        assert '<source document_id="doc-abc" filename="runbook.txt" page=3 score=0.9000>' in prompt
+        assert '<source id="1" document_id="doc-abc" filename="runbook.txt" page=3>' in prompt
         assert "Deploy the service using the runbook on page 3." in prompt
+
+    def test_sources_numbered_from_one_and_score_not_exposed(self):
+        builder = PromptBuilder()
+        context = _context(_chunk("first chunk"), _chunk("second chunk"), _chunk("third chunk"))
+        prompt = builder.format_user_prompt("q?", context)
+        assert re.findall(r'<source id="(\d+)"', prompt) == ["1", "2", "3"]
+        assert "score=" not in prompt
+
+    def test_system_prompt_requires_numbered_inline_citations(self):
+        assert "square brackets" in SYSTEM_PROMPT
+        assert "Only use ids that appear as <source id" in SYSTEM_PROMPT
+        assert "never invent or guess a citation number" in SYSTEM_PROMPT
 
     def test_no_context_means_only_question(self):
         builder = PromptBuilder()

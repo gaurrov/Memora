@@ -97,6 +97,19 @@ class TestComplete:
             {"role": "user", "content": "Hello!"},
         ]
 
+    def test_per_call_overrides_model_tokens_and_timeout(self, service, fake_groq):
+        service.complete(_messages(), model="small-model", max_tokens=64, timeout_seconds=4.0)
+        call = fake_groq.creates[0]
+        assert call["model"] == "small-model"
+        assert call["max_tokens"] == 64
+        assert call["timeout"] == 4.0
+
+    def test_defaults_unchanged_without_overrides(self, service, fake_groq):
+        service.complete(_messages())
+        call = fake_groq.creates[0]
+        assert call["model"] == settings.GROQ_MODEL
+        assert "timeout" not in call
+
     def test_strips_whitespace(self, fake_groq):
         fake_groq.content = "  The answer is 42.  \n"
         service = LLMService(client=fake_groq)
@@ -200,3 +213,51 @@ class TestCompleteStream:
         service = LLMService(client=fake_groq)
         chunks = list(service.complete_stream(_messages()))
         assert len(chunks) >= 2
+
+
+class TestRetrySemantics:
+    """complete() retries transient SDK errors (classified via the LLMException cause); complete_once() never retries."""
+
+    @pytest.fixture(autouse=True)
+    def _fast_retries(self, monkeypatch):
+        monkeypatch.setattr(settings, "RETRY_MAX_ATTEMPTS", 3)
+        monkeypatch.setattr(settings, "RETRY_BACKOFF_BASE_SECONDS", 0.0)
+        monkeypatch.setattr(settings, "RETRY_MAX_DELAY_SECONDS", 0.0)
+
+    @staticmethod
+    def _transient() -> Exception:
+        return type("APITimeoutError", (Exception,), {})("timed out")
+
+    def test_complete_retries_transient_errors(self, fake_groq):
+        fake_groq.error = self._transient()
+        with pytest.raises(LLMException):
+            LLMService(client=fake_groq).complete(_messages())
+        assert len(fake_groq.creates) == 3
+
+    def test_complete_recovers_after_transient_error(self, fake_groq):
+        service = LLMService(client=fake_groq)
+        original_create = fake_groq.chat.completions.create
+        failures = iter([self._transient()])
+
+        def flaky_create(**kwargs):
+            error = next(failures, None)
+            if error is not None:
+                fake_groq.creates.append(kwargs)
+                raise error
+            return original_create(**kwargs)
+
+        fake_groq.chat.completions.create = flaky_create
+        assert service.complete(_messages()) == "Generated answer"
+        assert len(fake_groq.creates) == 2
+
+    def test_complete_does_not_retry_non_transient_errors(self, fake_groq):
+        fake_groq.error = ValueError("bad request")
+        with pytest.raises(LLMException):
+            LLMService(client=fake_groq).complete(_messages())
+        assert len(fake_groq.creates) == 1
+
+    def test_complete_once_makes_exactly_one_attempt(self, fake_groq):
+        fake_groq.error = self._transient()
+        with pytest.raises(LLMException):
+            LLMService(client=fake_groq).complete_once(_messages())
+        assert len(fake_groq.creates) == 1

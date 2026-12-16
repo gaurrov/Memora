@@ -84,3 +84,16 @@ def test_rerank_scores_survive_context_compression(loads):
 def test_rerank_empty_input_returns_empty_without_loading(loads):
     assert CrossEncoderReranker("model-a").rerank("q", [], top_k=3) == []
     assert loads == []
+
+
+def test_rerank_settings_are_range_validated():
+    from pydantic import ValidationError
+
+    from src.core.config import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(RERANK_SCORE_THRESHOLD=1.5)
+    with pytest.raises(ValidationError):
+        Settings(RERANK_CANDIDATE_SCORE_FLOOR=-1.5)
+    with pytest.raises(ValidationError):
+        Settings(RERANK_CANDIDATES=0)

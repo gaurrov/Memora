@@ -24,6 +24,8 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (
         # Speeds up list_for_user (WHERE user_id=? ORDER BY created_at DESC).
         Index("ix_documents_user_id_created_at", "user_id", "created_at"),
+        # Duplicate-upload lookup: WHERE user_id=? AND content_sha256=?
+        Index("ix_documents_user_id_content_sha256", "user_id", "content_sha256"),
     )
 
     # Ownership — the cornerstone of per-user isolation for this table.
@@ -64,6 +66,8 @@ class Document(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # SHA-256 of the stored file; NULL for rows created before migration 0008.
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="documents")
 

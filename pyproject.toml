@@ -6,23 +6,28 @@ requires-python = ">=3.11"
 # Mirrors requirements.txt (the Dockerfile installs from that file). Keep in sync.
 # torch is intentionally absent: the Dockerfile installs the CPU wheel separately.
 dependencies = [
-    "fastapi==0.115.0",
-    "uvicorn[standard]==0.30.6",
+    "fastapi==0.168.1",
+    "starlette>=1.3.1",  # security floor (transitive)
+    "uvicorn[standard]==0.57.0",
     "sqlalchemy==2.0.35",
     "alembic==1.13.2",
     "psycopg2-binary==2.9.9",
     "pydantic==2.9.2",
     "pydantic-settings==2.5.2",
-    "python-jose[cryptography]==3.3.0",
+    "PyJWT==2.15.1",
     "bcrypt>=4.1.0",
-    "python-multipart==0.0.9",
-    "python-dotenv==1.0.1",
+    "python-multipart==0.0.34",
+    "python-dotenv==1.2.4",
     "email-validator==2.2.0",
     "groq>=1.6.0",
     "qdrant-client==1.11.3",
-    "pypdf==4.3.1",
+    "pypdf==7.4.0",
     "python-docx==1.1.2",
-    "sentence-transformers==3.1.1",
+    "sentence-transformers==6.3.0",
+    "transformers>=5.10.0",  # security floor (transitive)
+    "certifi>=2026.10.18",  # security floor (transitive)
+    "filelock>=4.3.0",  # security floor (transitive)
+    "setuptools>=84.1.0",  # security floor (transitive)
     "redis>=5.0.0",
     "rq>=1.16.0",
     "prometheus-client>=0.20.0",
@@ -46,6 +51,71 @@ testpaths = ["tests"]
 markers = [
     "live: opt-in end-to-end tests requiring a real Qdrant server and model weights (pytest --run-live)",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["storage", "frontend"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+# Pre-existing debt, kept out of the gate so CI can go green without source edits.
+# Each entry is a ratchet candidate: remove it once the underlying sites are fixed.
+ignore = [
+    "E501",  # 21 lines exceed 120 cols; formatter is not enforced yet
+    "B008",  # FastAPI Depends()/File()/Query() in defaults is the idiomatic DI pattern
+    "B904",  # raise-without-from in 4 except blocks (deps, security, auth_service)
+    "B905",  # zip() without strict= in 2 hot-path sites
+    "UP017", # datetime.timezone.utc vs datetime.UTC: cosmetic
+    "UP035", # collections.abc vs typing aliases: cosmetic, mixed usage across modules
+    "UP042", # str+Enum mixins kept for Pydantic/SQLAlchemy serialization compatibility
+    "UP012", # redundant encode("utf-8"): cosmetic
+    "UP032", # str.format in one prompt template: cosmetic
+    "UP041", # asyncio.TimeoutError alias: same class on 3.11
+    "UP037", # quoted annotations in models are required for SQLAlchemy string refs
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests: bare asserts, literal fixture credentials, /tmp fixtures, urlopen against localhost e2e scripts.
+"tests/**" = ["S101", "S105", "S106", "S108", "S310", "S311", "F401", "I001"]
+# Benchmarks use bare asserts as checks (pytest-benchmark).
+"benchmarks/**" = ["S101"]
+# conftest/cross-user tests set env vars before importing the app (import order is intentional).
+"tests/conftest.py" = ["E402"]
+"tests/test_cross_user_isolation.py" = ["E402", "F401"]
+"tests/test_rag_service.py" = ["F841"]
+"tests/test_reranker.py" = ["B018"]
+"tests/test_file_utils.py" = ["F401"]
+"tests/test_auth.py" = ["UP017"]
+# Retry jitter is not security-sensitive; retry asserts are internal invariants.
+"src/utils/retry.py" = ["S311", "S101"]
+# Literal token_type discriminator and the documented dev-only default DB password.
+"src/api/v1/schemas/auth_schema.py" = ["S105"]
+"src/core/config.py" = ["S105"]
+# Best-effort Redis cleanup is intentionally silent.
+"src/core/redis_client.py" = ["S110", "F841"]
+"src/main.py" = ["F811", "UP041", "I001"]
+"src/api/v1/endpoints/chat.py" = ["F401"]
+"src/core/metrics.py" = ["F401"]
+"src/services/ingestion_service.py" = ["F401"]
+"src/rag/loaders/csv_loader.py" = ["B007"]
+"alembic/**" = ["I001"]
+"src/rag/splitters/text_splitter.py" = ["W292"]
+"src/core/logging.py" = ["I001"]
+"src/db/base_class.py" = ["I001"]
+"src/services/auth_service.py" = ["I001"]
+"src/services/document_service.py" = ["I001"]
+"src/services/rag_service.py" = ["F841", "F401", "I001"]
+"src/models/*.py" = ["F821", "I001"]  # F821: SQLAlchemy string forward refs resolved via the registry
+"src/core/health.py" = ["I001"]
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
 
 [build-system]
 requires = ["setuptools>=68"]

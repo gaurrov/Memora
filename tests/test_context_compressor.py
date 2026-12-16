@@ -4,6 +4,8 @@ Unit tests for ContextCompressor.
 Verifies score ordering, near-duplicate removal, the character budget
 (including truncation of the overflowing final chunk), and empty input.
 """
+import dataclasses
+
 from src.rag.context.compressor import ContextCompressor
 from src.repositories.vector_repository import SearchResult
 
@@ -31,6 +33,14 @@ def _result(
 
 
 class TestOrdering:
+    def test_sorts_by_rank_score_when_present(self):
+        compressor = ContextCompressor(max_characters=100_000, dedupe_threshold=1.0)
+        fused_first = dataclasses.replace(_result("exact id match", 0.20, chunk_index=0), rank_score=0.033)
+        dense_best = dataclasses.replace(_result("semantic match", 0.90, chunk_index=1), rank_score=0.016)
+        ctx = compressor.compress([dense_best, fused_first])
+        assert [c.chunk_index for c in ctx.chunks] == [0, 1]
+        assert ctx.chunks[0].score == 0.20
+
     def test_sorts_by_score_descending_regardless_of_input_order(self):
         compressor = ContextCompressor(max_characters=100_000, dedupe_threshold=1.0)
         results = [

@@ -75,6 +75,18 @@ class DocumentProcessingException(AppException):
         super().__init__(message)
 
 
+class DuplicateDocumentException(AppException):
+    def __init__(self, existing_document_id: str):
+        super().__init__(
+            f"This file was already uploaded (document_id={existing_document_id})."
+        )
+
+
+class DocumentDeletionFailedException(AppException):
+    def __init__(self, message: str = "Document deletion did not complete. Retry the request."):
+        super().__init__(message)
+
+
 class TextExtractionException(AppException):
     def __init__(self, message: str = "Could not extract text from the document."):
         super().__init__(message)

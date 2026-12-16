@@ -45,6 +45,10 @@ class SourceSchema(BaseModel):
     filename: str = Field(description="Original filename of the source document.")
     page: int | None = Field(default=None, description="Page number within the source document, if available.")
     chunk_index: int = Field(description="Index of the chunk within the document.")
+    citation: int | None = Field(
+        default=None,
+        description="Number of this source's [n] marker in the answer text.",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -70,6 +74,7 @@ class SourceRefSchema(BaseModel):
     chunk_index: int
     score: float
     snippet: str
+    citation: int | None = None
 
 
 class ConversationResponse(BaseModel):

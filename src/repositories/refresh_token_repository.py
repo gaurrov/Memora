@@ -20,22 +20,25 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
     def __init__(self, db: Session) -> None:
         super().__init__(model=RefreshToken, db=db)
 
-    def add_for_user(self, user_id: UUID, token_id: UUID, expires_at: datetime) -> RefreshToken:
+    def add_for_user(
+        self, user_id: UUID, token_id: UUID, family_id: UUID, expires_at: datetime
+    ) -> RefreshToken:
         refresh_token = RefreshToken(
             user_id=user_id,
             token_hash=hash_token_identifier(token_id),
+            family_id=family_id,
             expires_at=expires_at,
         )
         self.db.add(refresh_token)
         self.db.flush()
         return refresh_token
 
-    def get_active_by_token_id(self, token_id: str | UUID) -> RefreshToken | None:
-        now = datetime.now(timezone.utc)
-        stmt = select(RefreshToken).where(
-            RefreshToken.token_hash == hash_token_identifier(token_id),
-            RefreshToken.revoked_at.is_(None),
-            RefreshToken.expires_at > now,
+    def get_by_token_id_for_update(self, token_id: str | UUID) -> RefreshToken | None:
+        """Row-lock the presented token so concurrent refreshes serialize on it."""
+        stmt = (
+            select(RefreshToken)
+            .where(RefreshToken.token_hash == hash_token_identifier(token_id))
+            .with_for_update()
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
@@ -49,15 +52,18 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         self.db.flush()
         return refresh_token
 
+    def revoke_family(self, family_id: UUID) -> int:
+        return self._revoke_active(RefreshToken.family_id == family_id)
+
     def revoke_all_for_user(self, user_id: UUID) -> int:
+        return self._revoke_active(RefreshToken.user_id == user_id)
+
+    def _revoke_active(self, condition) -> int:
         tokens = self.db.execute(
-            select(RefreshToken).where(
-                RefreshToken.user_id == user_id,
-                RefreshToken.revoked_at.is_(None),
-            )
+            select(RefreshToken).where(condition, RefreshToken.revoked_at.is_(None))
         ).scalars()
-        count = 0
         now = datetime.now(timezone.utc)
+        count = 0
         for token in tokens:
             token.revoked_at = now
             count += 1

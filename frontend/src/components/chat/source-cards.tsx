@@ -30,22 +30,11 @@ type DetailState =
   | { phase: "ready"; document: Document }
   | { phase: "error" }
 
-/** One card per unique (document, page) pair the backend cited. */
-function dedupeByDocumentPage(sources: ChatSource[]) {
-  const seen = new Set<string>()
-  return sources.filter((source) => {
-    const key = `${source.document_id}:${source.page ?? "-"}`
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-
 export function SourceCards({ sources }: { sources: ChatSource[] }) {
   const [selected, setSelected] = React.useState<ChatSource | null>(null)
   const [detail, setDetail] = React.useState<DetailState>({ phase: "loading" })
 
-  const cards = dedupeByDocumentPage(sources)
+  // One card per cited chunk: each keeps its own [n] number so inline markers resolve.
 
   const openCard = (source: ChatSource) => {
     setSelected(source)
@@ -77,10 +66,11 @@ export function SourceCards({ sources }: { sources: ChatSource[] }) {
         Sources
       </p>
       <div className="flex flex-wrap gap-2">
-        {cards.map((source) => (
+        {sources.map((source) => (
           <button
-            key={`${source.document_id}-${source.page ?? "nopage"}`}
+            key={`${source.citation ?? "x"}-${source.document_id}-${source.chunk_index}`}
             type="button"
+            data-source-number={source.citation ?? undefined}
             onClick={() => openCard(source)}
             title={typeof source.page === "number" ? `${source.filename} — page ${source.page}` : source.filename}
             aria-label={`Open details for ${source.filename}${typeof source.page === "number" ? `, page ${source.page}` : ""}`}
@@ -91,6 +81,14 @@ export function SourceCards({ sources }: { sources: ChatSource[] }) {
               "focus-visible:border-ring/60 focus-visible:ring-2 focus-visible:ring-ring/25",
             )}
           >
+            {source.citation != null && (
+              <span
+                aria-hidden="true"
+                className="flex size-5 shrink-0 items-center justify-center rounded-md bg-primary/10 text-[11px] font-semibold tabular-nums text-primary"
+              >
+                {source.citation}
+              </span>
+            )}
             <SourceFileIcon filename={source.filename} />
             <span className="min-w-0">
               <span className="block max-w-[180px] truncate text-[13px] leading-tight font-medium">

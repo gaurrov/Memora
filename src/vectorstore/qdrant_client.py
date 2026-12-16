@@ -35,7 +35,7 @@ def get_qdrant_client() -> QdrantClient:
         host=settings.QDRANT_HOST,
         port=settings.QDRANT_PORT,
         https=settings.QDRANT_USE_HTTPS,
-        api_key=settings.QDRANT_API_KEY,
+        api_key=settings.QDRANT_API_KEY or None,  # .env's empty QDRANT_API_KEY= must not send an empty key
         timeout=settings.QDRANT_TIMEOUT_SECONDS,
         grpc_port=settings.QDRANT_GRPC_PORT,
         prefer_grpc=settings.QDRANT_GRPC_ENABLED,

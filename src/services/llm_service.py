@@ -48,6 +48,10 @@ class ChatClient(Protocol):
 
 def _is_retryable_llm_error(exc: BaseException) -> bool:
     """Transient Groq/transport errors are retried; 4xx business errors are not."""
+    # complete_once() translates SDK errors into LLMException `from` the
+    # original; classify by that cause, otherwise nothing would ever retry.
+    if isinstance(exc, LLMException):
+        return exc.__cause__ is not None and _is_retryable_llm_error(exc.__cause__)
     if isinstance(exc, (TimeoutError, ConnectionError, OSError, BrokenPipeError)):
         return True
     # Match by class name to avoid importing the (heavy) groq SDK here.
@@ -95,19 +99,38 @@ class LLMService:
         return self._client
 
     @retry(target="groq", retry_on=_is_retryable_llm_error)
-    def complete(self, messages: Sequence[LLMMessage]) -> str:
+    def complete(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        """``complete_once`` with exponential-backoff retries on transient errors."""
+        return self.complete_once(
+            messages, model=model, max_tokens=max_tokens, timeout_seconds=timeout_seconds
+        )
+
+    def complete_once(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> str:
         """
         Generate a single assistant turn for the given message list and
-        return its text content. Raises LLMException on transport errors
-        or an empty response.
+        return its text content, in exactly one attempt (use for best-effort
+        calls with a latency budget, e.g. query rewriting). Per-call
+        ``model``/``max_tokens``/``timeout_seconds`` override the instance
+        defaults. Raises LLMException on transport errors or an empty response.
         """
         try:
             with llm_request_duration_seconds.time():
                 response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=[message.to_dict() for message in messages],
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature,
+                    **self._request_kwargs(messages, model, max_tokens, timeout_seconds),
                 )
         except LLMException:
             llm_requests_total.labels(outcome="error").inc()
@@ -126,6 +149,23 @@ class LLMService:
         llm_requests_total.labels(outcome="success").inc()
         return content.strip()
 
+    def _request_kwargs(
+        self,
+        messages: Sequence[LLMMessage],
+        model: str | None,
+        max_tokens: int | None,
+        timeout_seconds: float | None,
+    ) -> dict:
+        kwargs: dict = {
+            "model": model or self.model,
+            "messages": [message.to_dict() for message in messages],
+            "max_tokens": max_tokens or self.max_tokens,
+            "temperature": self.temperature,
+        }
+        if timeout_seconds is not None:
+            kwargs["timeout"] = timeout_seconds
+        return kwargs
+
     def complete_stream(self, messages: Sequence[LLMMessage]) -> Iterator[str]:
         """Yield text chunks as they arrive from the Groq streaming API.
 
@@ -138,11 +178,7 @@ class LLMService:
         try:
             with llm_request_duration_seconds.time():
                 stream = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=[message.to_dict() for message in messages],
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature,
-                    stream=True,
+                    **self._request_kwargs(messages, None, None, None), stream=True,
                 )
         except LLMException:
             llm_requests_total.labels(outcome="error").inc()

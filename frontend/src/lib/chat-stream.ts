@@ -1,5 +1,5 @@
-import axios from 'axios';
 import { useAuthStore } from '@/stores/auth-store';
+import { API_BASE, refreshSession } from '@/lib/api';
 import type { ChatSource } from '@/types';
 
 /**
@@ -12,34 +12,14 @@ import type { ChatSource } from '@/types';
  * (see the docstring in src/api/v1/endpoints/chat.py).
  *
  * EventSource cannot send an Authorization header, so this uses fetch +
- * ReadableStream and parses SSE frames manually. A 401 triggers a single
- * token refresh (same contract as lib/api.ts) before failing.
+ * ReadableStream and parses SSE frames manually. A 401 triggers the shared
+ * single-flight refreshSession() (lib/api.ts) before failing.
  */
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1';
 
 export interface StreamChatCallbacks {
   onToken: (text: string) => void;
   onDone: (sources: ChatSource[]) => void;
   onError: (message: string) => void;
-}
-
-/** Refresh the auth tokens; returns true when new tokens were stored. */
-async function refreshTokens(): Promise<boolean> {
-  const refreshToken = useAuthStore.getState().refreshToken;
-  if (!refreshToken) return false;
-  try {
-    const response = await axios.post(
-      `${API_BASE}/auth/refresh`,
-      { refresh_token: refreshToken },
-      { headers: { 'Content-Type': 'application/json' } },
-    );
-    const tokens = response.data;
-    useAuthStore.getState().setTokens(tokens.access_token, tokens.refresh_token);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -75,6 +55,7 @@ export async function streamChat(
     try {
       response = await fetch(`${API_BASE}/chat/stream`, {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -96,7 +77,7 @@ export async function streamChat(
       return;
     }
 
-    if (response.status === 401 && attempt < 2 && (await refreshTokens())) {
+    if (response.status === 401 && attempt < 2 && (await refreshSession().then(() => true, () => false))) {
       continue; // refreshed — retry with the new access token
     }
 

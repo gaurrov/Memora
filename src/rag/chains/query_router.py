@@ -16,19 +16,20 @@ conversation history.  It:
 - and is safe to call before (or instead of) the expensive
   embed -> search -> rerank pipeline.
 
-Routing strategy (conservative, errs toward DOCUMENT):
-    1. If the message is pure small-talk (``is_conversational``), route
-       to CHAT -- greetings never need document context.
+Routing strategy:
+    1. If the message is pure small-talk (``is_conversational``) or empty,
+       route to CHAT with ``search_query=None`` -- no retrieval at all.
     2. If the message contains an explicit document-reference signal
        (possessive + document-type, file extension, attribution phrase,
-       "my uploaded ..."), route to DOCUMENT.
-    3. If the message is a short, ambiguous follow-up (no standard
-       question-word opener) and the most recent assistant response was
-       grounded in documents (``retrieval_metadata`` is non-empty),
-       route to DOCUMENT -- the user is continuing the document
-       conversation.
-    4. Otherwise, default to CHAT -- general knowledge questions and
-       open-ended conversation do not require retrieval.
+       "my uploaded ..."), or is a short, ambiguous follow-up (no standard
+       question-word opener) after a document-grounded assistant answer,
+       route to DOCUMENT with ``explicit_document_reference=True``.
+    3. Otherwise route to CHAT with a ``search_query`` -- a retrieval
+       candidate. ``RAGService`` (``ROUTING_MODE=retrieve_always``) searches
+       it and only falls back to a plain CHAT reply when nothing is relevant.
+
+``search_query`` is therefore ``None`` only for small-talk; the router
+never decides relevance -- that is a retrieval-time (score) decision.
 
 Security invariants:
     - ``user_id`` is never read, written, or passed.
@@ -58,6 +59,7 @@ class RoutingResult:
 
     route: Route
     search_query: str | None = None
+    explicit_document_reference: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +136,7 @@ class QueryRouter:
         message: str,
         history: Sequence | None = None,
     ) -> RoutingResult:
-        """Classify *message* as CHAT or DOCUMENT.
+        """Classify *message*; see the module docstring for the rules.
 
         Parameters
         ----------
@@ -149,34 +151,23 @@ class QueryRouter:
         Returns
         -------
         RoutingResult
-            ``route`` is ``Route.CHAT`` or ``Route.DOCUMENT``.
-            ``search_query`` is ``None`` for CHAT, and a sanitized copy
-            of the message for DOCUMENT.
+            ``route`` is ``Route.DOCUMENT`` only with an explicit reference
+            (then ``explicit_document_reference`` is True). ``search_query``
+            is ``None`` only for small-talk; otherwise a sanitized copy of
+            the message.
         """
         cleaned = message.strip()
-        if not cleaned:
+        # 1. Empty or pure small-talk -> CHAT, no retrieval.
+        if not cleaned or is_conversational(cleaned):
             return RoutingResult(route=Route.CHAT)
 
-        # 1. Pure small-talk -> CHAT
-        if is_conversational(cleaned):
-            return RoutingResult(route=Route.CHAT)
+        query = self._sanitize_query(cleaned)
+        # 2. Explicit document reference (signal or history follow-up) -> DOCUMENT.
+        if self._has_document_signal(cleaned) or self._history_implies_document(cleaned, history):
+            return RoutingResult(Route.DOCUMENT, query, explicit_document_reference=True)
 
-        # 2. Explicit document signals -> DOCUMENT
-        if self._has_document_signal(cleaned):
-            return RoutingResult(
-                route=Route.DOCUMENT,
-                search_query=self._sanitize_query(cleaned),
-            )
-
-        # 3. History-aware: ambiguous follow-up after a document answer -> DOCUMENT
-        if self._history_implies_document(cleaned, history):
-            return RoutingResult(
-                route=Route.DOCUMENT,
-                search_query=self._sanitize_query(cleaned),
-            )
-
-        # 4. Default -> CHAT
-        return RoutingResult(route=Route.CHAT)
+        # 3. Everything else is a retrieval candidate on a CHAT route.
+        return RoutingResult(Route.CHAT, query)
 
     # ------------------------------------------------------------------
     # Document-signal detection

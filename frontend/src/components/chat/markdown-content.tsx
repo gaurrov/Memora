@@ -17,6 +17,76 @@ import { cn } from "@/lib/utils"
  * inline code, fenced code blocks and links readable in both themes.
  */
 
+/** Minimal structural view of an mdast node; only what the citation plugin touches. */
+interface MdNode {
+  type: string
+  value?: string
+  url?: string
+  children?: MdNode[]
+}
+
+const CITATION_PATTERN = /\[(\d+)\]/g
+
+/** Splits prose on `[n]` markers; each becomes a `#cite-n` link (code spans are never text nodes here). */
+function splitCitations(value: string): MdNode[] {
+  const nodes: MdNode[] = []
+  let last = 0
+  for (const match of value.matchAll(CITATION_PATTERN)) {
+    const index = match.index ?? 0
+    if (index > last) nodes.push({ type: "text", value: value.slice(last, index) })
+    nodes.push({ type: "link", url: `#cite-${match[1]}`, children: [{ type: "text", value: match[1] }] })
+    last = index + match[0].length
+  }
+  if (last === 0) return [{ type: "text", value }]
+  if (last < value.length) nodes.push({ type: "text", value: value.slice(last) })
+  return nodes
+}
+
+function linkCitations(node: MdNode): void {
+  if (!node.children) return
+  node.children = node.children.flatMap((child) => {
+    if (child.type === "text" && child.value) return splitCitations(child.value)
+    if (child.type !== "link") linkCitations(child)
+    return [child]
+  })
+}
+
+/** remark plugin: `[n]` in answer prose becomes an in-page citation link. */
+const remarkCitations = () => (tree: MdNode) => linkCitations(tree)
+
+/** Inline `[n]` marker. Scrolls to and briefly highlights the matching source card in the same answer. */
+function CitationButton({ number }: { number: number }) {
+  const focusSource = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const card = event.currentTarget
+      .closest("[data-answer]")
+      ?.querySelector<HTMLElement>(`[data-source-number="${number}"]`)
+    if (!card) return
+    card.scrollIntoView({ behavior: "smooth", block: "center" })
+    card.focus({ preventScroll: true })
+    card.animate(
+      [{ boxShadow: "0 0 0 3px var(--ring)" }, { boxShadow: "0 0 0 0 transparent" }],
+      { duration: 1200 },
+    )
+  }
+
+  return (
+    <sup className="ml-0.5 leading-none">
+      <button
+        type="button"
+        aria-label={`Source ${number}`}
+        onClick={focusSource}
+        className={cn(
+          "inline-flex h-4 min-w-4 cursor-pointer items-center justify-center rounded-sm bg-primary/10 px-1",
+          "text-[10px] font-semibold tabular-nums text-primary hover:bg-primary/20",
+          "outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+        )}
+      >
+        {number}
+      </button>
+    </sup>
+  )
+}
+
 const markdownComponents: Components = {
   h1: ({ className, ...props }) => (
     <h1 className={cn("mt-5 mb-3 text-lg font-semibold tracking-tight first:mt-0", className)} {...props} />
@@ -37,14 +107,19 @@ const markdownComponents: Components = {
     <strong className={cn("font-semibold text-foreground", className)} {...props} />
   ),
   em: ({ className, ...props }) => <em className={cn("italic", className)} {...props} />,
-  a: ({ className, ...props }) => (
-    <a
-      target="_blank"
-      rel="noopener noreferrer"
-      className={cn("font-medium text-primary underline underline-offset-2 hover:opacity-80", className)}
-      {...props}
-    />
-  ),
+  a: ({ className, href, ...props }) => {
+    const citation = href?.match(/^#cite-(\d+)$/)
+    if (citation) return <CitationButton number={Number(citation[1])} />
+    return (
+      <a
+        target="_blank"
+        rel="noopener noreferrer"
+        href={href}
+        className={cn("font-medium text-primary underline underline-offset-2 hover:opacity-80", className)}
+        {...props}
+      />
+    )
+  },
   ul: ({ className, ...props }) => (
     <ul className={cn("my-2.5 ml-5 list-disc space-y-1 marker:text-muted-foreground", className)} {...props} />
   ),
@@ -113,7 +188,11 @@ export function MarkdownContent({
 }) {
   return (
     <div className={cn("text-sm text-foreground", className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]} components={markdownComponents}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkCitations]}
+        rehypePlugins={[rehypeSanitize]}
+        components={markdownComponents}
+      >
         {content}
       </ReactMarkdown>
     </div>

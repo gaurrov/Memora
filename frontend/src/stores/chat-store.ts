@@ -70,6 +70,7 @@ function messageFromHistory(message: ConversationMessage): ChatMessage | null {
     filename: ref.filename,
     page: ref.page_number ?? null,
     chunk_index: ref.chunk_index,
+    citation: ref.citation ?? null,
   }));
   return {
     id: String(message.id),

@@ -28,9 +28,12 @@ RAG service - orchestrates the full retrieval-augmented generation flow:
         v
     [save] Conversation + user/assistant messages persisted (user-scoped)
 
-If retrieval returns nothing relevant (empty after the score threshold),
-the service returns a polite refusal WITHOUT calling the LLM - the model
-can never hallucinate an answer for context it was never given.
+Routing (``ROUTING_MODE``): ``retrieve_always`` (default) searches every
+non-small-talk message. If nothing relevant survives the threshold, the
+message is answered as a plain CHAT reply (no sources) -- unless it carried
+an explicit document reference, in which case the polite refusal is returned
+WITHOUT calling the LLM. ``heuristic`` retrieves only on explicit signals.
+The model is never called with empty document context on the DOCUMENT route.
 
 `user_id` comes only from the authenticated request (via deps), never
 from the client, and is threaded into every repository/vector call.
@@ -38,7 +41,7 @@ from the client, and is threaded into every repository/vector call.
 import hashlib
 import logging
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, replace
 from typing import Iterator, Sequence
 
 from src.core.config import settings
@@ -47,6 +50,7 @@ from src.core.exceptions import ConversationNotFoundException
 from src.models.conversation_model import Conversation
 from src.models.message_model import Message
 from src.rag.chains.injection_guard import PromptInjectionGuard
+from src.rag.chains.citations import select_cited_sources
 from src.rag.chains.intent_classifier import is_conversational
 from src.rag.chains.prompt_builder import (
     CONVERSATIONAL_SYSTEM_PROMPT,
@@ -54,12 +58,13 @@ from src.rag.chains.prompt_builder import (
     HistoryItem,
     PromptBuilder,
 )
-from src.rag.chains.query_router import QueryRouter, Route
+from src.rag.chains.query_rewriter import QueryRewriter
+from src.rag.chains.query_router import QueryRouter, Route, RoutingResult
 from src.rag.context.compressor import CompressedContext, ContextCompressor, ContextChunk
 from src.rag.rerankers.base import IdentityReranker, Reranker
 from src.repositories.conversation_repository import ConversationRepository
 from src.repositories.message_repository import MessageRepository
-from src.repositories.vector_repository import VectorRepository
+from src.repositories.vector_repository import SearchResult, VectorRepository
 from src.services.embedding_service import EmbeddingService
 from src.services.llm_service import LLMMessage, LLMService
 
@@ -76,6 +81,8 @@ class SourceRef:
     chunk_index: int
     score: float
     snippet: str
+    # 1-based number of the <source id> in the prompt; set when the answer cites it.
+    citation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -102,10 +109,15 @@ class RAGService:
         guard: PromptInjectionGuard | None = None,
         reranker: Reranker | None = None,
         query_router: QueryRouter | None = None,
+        query_rewriter: QueryRewriter | None = None,
         top_k: int | None = None,
         score_threshold: float | None = None,
         rerank_enabled: bool | None = None,
         rerank_top_k: int | None = None,
+        rerank_candidates: int | None = None,
+        rerank_candidate_score_floor: float | None = None,
+        rerank_score_threshold: float | None = None,
+        routing_mode: str | None = None,
         history_limit: int | None = None,
         history_max_characters: int | None = None,
         answer_cache=None,
@@ -121,6 +133,7 @@ class RAGService:
         self.guard = guard or PromptInjectionGuard()
         self.reranker = reranker or IdentityReranker()
         self.query_router = query_router or QueryRouter()
+        self.query_rewriter = query_rewriter or QueryRewriter(llm_service)
 
         self.top_k = top_k or settings.RETRIEVAL_TOP_K
         self.score_threshold = (
@@ -130,6 +143,18 @@ class RAGService:
             rerank_enabled if rerank_enabled is not None else settings.RERANK_ENABLED
         )
         self.rerank_top_k = rerank_top_k or settings.RERANK_TOP_K
+        self.rerank_candidates = rerank_candidates or settings.RERANK_CANDIDATES
+        self.rerank_candidate_score_floor = (
+            rerank_candidate_score_floor
+            if rerank_candidate_score_floor is not None
+            else settings.RERANK_CANDIDATE_SCORE_FLOOR
+        )
+        self.rerank_score_threshold = (
+            rerank_score_threshold
+            if rerank_score_threshold is not None
+            else settings.RERANK_SCORE_THRESHOLD
+        )
+        self.routing_mode = routing_mode or settings.ROUTING_MODE
         self.history_limit = history_limit or settings.CONVERSATION_HISTORY_LIMIT
         if history_max_characters is not None:
             self.history_max_characters = history_max_characters
@@ -158,9 +183,9 @@ class RAGService:
         # 3. Load history for routing decision (shared by both routes).
         history = self._load_history(conversation, user_id)
 
-        # 4. Route: CHAT skips Qdrant entirely; DOCUMENT runs the full pipeline.
+        # 4. Route: small-talk skips Qdrant; everything else is retrieval-gated.
         routing = self.query_router.route(cleaned, history)
-        if routing.route is Route.CHAT:
+        if not self._needs_retrieval(routing):
             return self._answer_chat(cleaned, user_id, conversation, history)
 
         # --- DOCUMENT route below (existing pipeline) ---
@@ -175,40 +200,27 @@ class RAGService:
             answer = cached["answer"]
             refused = bool(cached["refused"])
             chunks = [ContextChunk(**chunk) for chunk in cached["chunks"]]
-            sources = [self._to_source_ref(chunk) for chunk in chunks]
             logger.info(
-                "RAG answer served from cache user=%s conversation=%s refused=%s sources=%d",
-                user_id, conversation.id if conversation else None, refused, len(sources),
+                "RAG answer served from cache user=%s conversation=%s refused=%s",
+                user_id, conversation.id if conversation else None, refused,
             )
         else:
-            # 5. Embed the query.
-            query_vector = self.embedding_service.embed_query(cleaned)
-
-            # 6. Semantic retrieval - always scoped to `user_id` by the repository.
-            candidate_limit = self.top_k * 2 if self.rerank_enabled else self.top_k
-            results = self.vector_repository.search(
-                query_vector,
-                user_id,
-                limit=candidate_limit,
-                score_threshold=self.score_threshold,
-            )
-            results = self.reranker.rerank(
-                cleaned,
-                results,
-                top_k=self.rerank_top_k if self.rerank_enabled else self.top_k,
-            )
+            # 5-6. Rewrite follow-ups, embed + user-scoped search (+ rerank); only relevant results survive.
+            results = self._retrieve(self.query_rewriter.rewrite(cleaned, history), user_id)
+            if not results and not routing.explicit_document_reference:
+                return self._answer_chat(cleaned, user_id, conversation, history)
 
             # 6b. Scan retrieved context for injection (uploads are untrusted).
             self._scan_context_for_injection(results, user_id)
 
             # 7. Compress the context into a character budget.
             compressed = self.compressor.compress(results)
+            chunks = compressed.chunks
 
             # 8. Generate the answer (or refuse without calling the LLM).
-            if not compressed.chunks:
+            if not chunks:
                 answer = INSUFFICIENT_CONTEXT_RESPONSE
                 refused = True
-                sources: list[SourceRef] = []
                 logger.info(
                     "RAG refused answer for user=%s conversation=%s: no relevant context",
                     user_id, conversation.id if conversation else None,
@@ -224,7 +236,6 @@ class RAGService:
                     ]
                 )
                 refused = False
-                sources = [self._to_source_ref(chunk) for chunk in compressed.chunks]
 
             if cache_key is not None:
                 self._answer_cache.set_json(
@@ -232,12 +243,15 @@ class RAGService:
                     {
                         "answer": answer,
                         "refused": refused,
-                        "chunks": [asdict(chunk) for chunk in compressed.chunks],
+                        "chunks": [asdict(chunk) for chunk in chunks],
                     },
                     ttl=settings.RAG_CACHE_TTL_SECONDS,
                 )
 
-        # 9. Persist the exchange (user + assistant messages).
+        # 9. Keep only the sources the answer cites (all of them if none are cited).
+        sources = select_cited_sources(answer, self._numbered_sources(chunks))
+
+        # 10. Persist the exchange (user + assistant messages).
         conversation, user_message, assistant_message = self._persist_exchange(
             conversation, cleaned, answer, sources, user_id
         )
@@ -364,9 +378,9 @@ class RAGService:
         # 3. Load history for routing decision.
         history = self._load_history(conversation, user_id)
 
-        # 4. Route: CHAT skips Qdrant entirely; DOCUMENT runs the full pipeline.
+        # 4. Route: small-talk skips Qdrant; everything else is retrieval-gated.
         routing = self.query_router.route(cleaned, history)
-        if routing.route is Route.CHAT:
+        if not self._needs_retrieval(routing):
             yield from self._answer_stream_chat(cleaned, user_id, conversation, history)
             return
 
@@ -381,42 +395,30 @@ class RAGService:
             answer = cached["answer"]
             refused = bool(cached["refused"])
             chunks = [ContextChunk(**chunk) for chunk in cached["chunks"]]
-            sources = [self._to_source_ref(chunk) for chunk in chunks]
             logger.info(
-                "RAG stream served from cache user=%s conversation=%s refused=%s sources=%d",
-                user_id, conversation.id if conversation else None, refused, len(sources),
+                "RAG stream served from cache user=%s conversation=%s refused=%s",
+                user_id, conversation.id if conversation else None, refused,
             )
             yield {"type": "token", "content": answer}
         else:
 
-            # 3. Embed.
-            query_vector = self.embedding_service.embed_query(cleaned)
-
-            # 4. Retrieve — always scoped to user_id.
-            candidate_limit = self.top_k * 2 if self.rerank_enabled else self.top_k
-            results = self.vector_repository.search(
-                query_vector,
-                user_id,
-                limit=candidate_limit,
-                score_threshold=self.score_threshold,
-            )
-            results = self.reranker.rerank(
-                cleaned,
-                results,
-                top_k=self.rerank_top_k if self.rerank_enabled else self.top_k,
-            )
+            # 3-4. Rewrite follow-ups, embed + user-scoped search (+ rerank); only relevant results survive.
+            results = self._retrieve(self.query_rewriter.rewrite(cleaned, history), user_id)
+            if not results and not routing.explicit_document_reference:
+                yield from self._answer_stream_chat(cleaned, user_id, conversation, history)
+                return
 
             # 4b. Scan for injection in retrieved context.
             self._scan_context_for_injection(results, user_id)
 
             # 5. Compress.
             compressed = self.compressor.compress(results)
+            chunks = compressed.chunks
 
             # 6. Generate or refuse.
-            if not compressed.chunks:
+            if not chunks:
                 answer = INSUFFICIENT_CONTEXT_RESPONSE
                 refused = True
-                sources: list[SourceRef] = []
                 logger.info(
                     "RAG stream refused for user=%s conversation=%s: no relevant context",
                     user_id, conversation.id if conversation else None,
@@ -442,7 +444,6 @@ class RAGService:
 
                 answer = "".join(answer_chunks).strip()
                 refused = False
-                sources = [self._to_source_ref(chunk) for chunk in compressed.chunks]
 
             if cache_key is not None:
                 self._answer_cache.set_json(
@@ -450,12 +451,15 @@ class RAGService:
                     {
                         "answer": answer,
                         "refused": refused,
-                        "chunks": [asdict(chunk) for chunk in compressed.chunks],
+                        "chunks": [asdict(chunk) for chunk in chunks],
                     },
                     ttl=settings.RAG_CACHE_TTL_SECONDS,
                 )
 
-        # 7. Persist the exchange.
+        # 7. Keep only the cited sources (the full answer is known only now).
+        sources = select_cited_sources(answer, self._numbered_sources(chunks))
+
+        # 8. Persist the exchange.
         conversation, user_message, assistant_message = self._persist_exchange(
             conversation, cleaned, answer, sources, user_id
         )
@@ -465,7 +469,7 @@ class RAGService:
             user_id, conversation.id, refused, len(sources),
         )
 
-        # 8. Final sources event.
+        # 9. Final sources event.
         yield {
             "type": "sources",
             "sources": [
@@ -474,6 +478,7 @@ class RAGService:
                     "filename": source.filename,
                     "page": source.page_number,
                     "chunk_index": source.chunk_index,
+                    "citation": source.citation,
                 }
                 for source in sources
             ],
@@ -482,6 +487,42 @@ class RAGService:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    def _needs_retrieval(self, routing: RoutingResult) -> bool:
+        if self.routing_mode == "heuristic":
+            return routing.route is Route.DOCUMENT
+        return routing.search_query is not None
+
+    def _retrieve(self, query: str, user_id: uuid.UUID) -> list[SearchResult]:
+        """Embed, search (always user-scoped) and rerank; returns only relevant results.
+
+        Without reranking, ``RETRIEVAL_SCORE_THRESHOLD`` (cosine) is applied in Qdrant.
+        With reranking, ``RERANK_CANDIDATES`` are fetched above a low cosine floor,
+        reranked, and results scoring below ``RERANK_SCORE_THRESHOLD`` are dropped.
+        """
+        query_vector = self.embedding_service.embed_query(query)
+        if not self.rerank_enabled:
+            results = self.vector_repository.search(
+                query_vector, user_id, query_text=query,
+                limit=self.top_k, score_threshold=self.score_threshold,
+            )
+            return self.reranker.rerank(query, results, top_k=self.top_k)
+
+        candidates = self.vector_repository.search(
+            query_vector,
+            user_id,
+            query_text=query,
+            limit=self.rerank_candidates,
+            score_threshold=self.rerank_candidate_score_floor,
+        )
+        reranked = self.reranker.rerank(query, candidates, top_k=self.rerank_top_k)
+        # Reranker order supersedes the hybrid RRF order: clear rank_score so the
+        # compressor's rank_score-first sort does not undo the rerank.
+        return [
+            replace(result, rank_score=None)
+            for result in reranked
+            if result.score >= self.rerank_score_threshold
+        ]
+
     @staticmethod
     def _answer_cache_key(user_id: uuid.UUID, cleaned_question: str) -> str:
         """Cache key for a (user, question) answer. User-scoped by construction."""
@@ -606,15 +647,20 @@ class RAGService:
             )
 
     @staticmethod
-    def _to_source_ref(chunk) -> SourceRef:
-        return SourceRef(
-            document_id=chunk.document_id,
-            filename=chunk.filename,
-            page_number=chunk.page_number,
-            chunk_index=chunk.chunk_index,
-            score=chunk.score,
-            snippet=chunk.content[:500],
-        )
+    def _numbered_sources(chunks: Sequence[ContextChunk]) -> list[SourceRef]:
+        """SourceRefs numbered 1..n exactly as PromptBuilder labels the <source id> tags."""
+        return [
+            SourceRef(
+                document_id=chunk.document_id,
+                filename=chunk.filename,
+                page_number=chunk.page_number,
+                chunk_index=chunk.chunk_index,
+                score=chunk.score,
+                snippet=chunk.content[:500],
+                citation=number,
+            )
+            for number, chunk in enumerate(chunks, start=1)
+        ]
 
     @staticmethod
     def _serialize_sources(sources: Sequence[SourceRef]) -> list[dict] | None:
@@ -629,6 +675,7 @@ class RAGService:
                 "chunk_index": source.chunk_index,
                 "score": source.score,
                 "snippet": source.snippet,
+                "citation": source.citation,
             }
             for source in sources
         ]

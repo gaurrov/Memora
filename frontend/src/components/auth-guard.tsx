@@ -3,6 +3,8 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores/auth-store';
+import { apiClient, refreshSession } from '@/lib/api';
+import type { User } from '@/types';
 
 const emptySubscribe = () => () => {};
 
@@ -15,27 +17,40 @@ function useHydrated() {
   );
 }
 
+/** Restore the session from the HttpOnly refresh cookie after a page load. */
+async function restoreSession(): Promise<void> {
+  await refreshSession();
+  if (!useAuthStore.getState().user) {
+    const { data } = await apiClient.get<User>('/users/profile');
+    useAuthStore.getState().setUser(data);
+  }
+}
+
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const { accessToken } = useAuthStore();
   const router = useRouter();
   const pathname = usePathname();
   const isMounted = useHydrated();
 
+  const isAuthRoute = pathname.startsWith('/login') || pathname.startsWith('/signup');
+  const isPublicRoute = pathname === '/';
+  const isProtected = !isAuthRoute && !isPublicRoute;
+
   useEffect(() => {
     if (!isMounted) return;
 
-    const isAuthRoute = pathname.startsWith('/login') || pathname.startsWith('/signup');
-    const isPublicRoute = pathname === '/';
-
-    if (!accessToken && !isAuthRoute && !isPublicRoute) {
-      router.push('/login');
-    } else if (accessToken && isAuthRoute) {
-      router.push('/dashboard'); // Main application entry after login
+    if (accessToken) {
+      if (isAuthRoute) router.push('/dashboard'); // Main application entry after login
+      return;
     }
-  }, [accessToken, pathname, router, isMounted]);
+    // Protected route without an in-memory token: try the cookie-backed session first.
+    if (isProtected) {
+      restoreSession().catch(() => router.push('/login'));
+    }
+  }, [accessToken, isAuthRoute, isProtected, router, isMounted]);
 
-  // Prevent hydration errors by not rendering children immediately if state might mismatch
-  if (!isMounted) {
+  // Hold protected content until a session exists; a failed restore lands on /login.
+  if (!isMounted || (isProtected && !accessToken)) {
     return null;
   }
 

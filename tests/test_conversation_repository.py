@@ -11,6 +11,7 @@ import pytest
 from src.core.constants import MessageRole
 from src.models.conversation_model import Conversation
 from src.models.message_model import Message
+from src.models.user_model import User
 from src.repositories.conversation_repository import ConversationRepository
 from src.repositories.message_repository import MessageRepository
 
@@ -25,11 +26,21 @@ def message_repo(db_session):
     return MessageRepository(db_session)
 
 
+def _ensure_user(db, user_id):
+    """Insert the owning user so FK constraints hold on Postgres (SQLite doesn't enforce them)."""
+    if db.get(User, user_id) is None:
+        db.add(User(id=user_id, username=f"u_{user_id.hex[:12]}", email=f"{user_id.hex}@example.com",
+                    hashed_password="not-a-real-hash"))
+        db.commit()
+
+
 def _create_conversation(repo, user_id, title="A conversation"):
+    _ensure_user(repo.db, user_id)
     return repo.create(Conversation(user_id=user_id, title=title))
 
 
 def _create_message(repo, conversation_id, user_id, role, content):
+    _ensure_user(repo.db, user_id)
     return repo.create(
         Message(conversation_id=conversation_id, user_id=user_id, role=role, content=content)
     )

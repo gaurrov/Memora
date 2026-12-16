@@ -20,7 +20,7 @@ Events are newline-delimited JSON prefixed with ``data: ``:
 
   data: {"type":"token","content":"Hello"}\n
   data: {"type":"token","content":" world."}\n
-  data: {"type":"sources","sources":[{"document_id":"...","filename":"doc.pdf","page":1,"chunk_index":0}]}\n
+  data: {"type":"sources","sources":[{"document_id":"...","filename":"doc.pdf","page":1,"chunk_index":0,"citation":1}]}\n
 
 Event types:
   ``token``    — Incremental text chunk from the LLM.  Multiple events
@@ -105,6 +105,7 @@ def ask_question(
                 filename=source.filename,
                 page=source.page_number,
                 chunk_index=source.chunk_index,
+                citation=source.citation,
             )
             for source in result.sources
         ],

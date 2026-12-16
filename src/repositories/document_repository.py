@@ -10,7 +10,7 @@ caller to forget the ownership filter. See `get_by_id_for_user`.
 import logging
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from src.core.constants import ProcessingStatus
@@ -47,7 +47,10 @@ class DocumentRepository(BaseRepository[Document]):
     def list_for_user(
         self, user_id: uuid.UUID, limit: int = 50, offset: int = 0
     ) -> tuple[list[Document], int]:
-        filters = (Document.user_id == user_id,)
+        filters = (
+            Document.user_id == user_id,
+            Document.processing_status != ProcessingStatus.DELETING,
+        )
 
         count_stmt = select(func.count()).select_from(Document).where(*filters)
         total = self.db.execute(count_stmt).scalar_one()
@@ -62,6 +65,66 @@ class DocumentRepository(BaseRepository[Document]):
         documents = list(self.db.execute(stmt).scalars().all())
 
         return documents, total
+
+    def find_active_by_hash(self, user_id: uuid.UUID, content_sha256: str) -> Document | None:
+        """Same user's non-failed, non-deleting document with this content hash."""
+        stmt = (
+            select(Document)
+            .where(
+                Document.user_id == user_id,
+                Document.content_sha256 == content_sha256,
+                Document.processing_status.not_in(
+                    [ProcessingStatus.FAILED, ProcessingStatus.DELETING]
+                ),
+            )
+            .limit(1)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_status_for_user(
+        self, document_id: uuid.UUID, user_id: uuid.UUID
+    ) -> ProcessingStatus | None:
+        """Fresh status read from the DB (not the identity map); None if the row is gone."""
+        stmt = select(Document.processing_status).where(
+            Document.id == document_id, Document.user_id == user_id
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def set_status_unless_deleting(
+        self,
+        document_id: uuid.UUID,
+        user_id: uuid.UUID,
+        status: ProcessingStatus,
+        chunk_count: int | None = None,
+        error_message: str | None = None,
+    ) -> bool:
+        """
+        Atomic conditional status write used by ingestion. Never overwrites a
+        DELETING row or writes to a missing row. Returns True if the row was
+        updated. The WHERE clause is re-evaluated under the row lock, so this
+        is race-free against a concurrent delete_document.
+        """
+        values: dict[str, object] = {"processing_status": status, "error_message": error_message}
+        if chunk_count is not None:
+            values["chunk_count"] = chunk_count
+        stmt = (
+            update(Document)
+            .where(
+                Document.id == document_id,
+                Document.user_id == user_id,
+                Document.processing_status != ProcessingStatus.DELETING,
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        rowcount = self.db.execute(stmt).rowcount
+        self.db.commit()
+        return rowcount == 1
+
+    def mark_deleting(self, document: Document) -> None:
+        """Flip to DELETING and commit before any side effect of a delete."""
+        document.processing_status = ProcessingStatus.DELETING
+        self.db.commit()
 
     def delete_for_user(self, document_id: uuid.UUID, user_id: uuid.UUID) -> bool:
         """

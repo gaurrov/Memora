@@ -71,10 +71,15 @@ class UserLoginRequest(BaseModel):
 
 
 class TokenResponse(BaseModel):
+    """
+    `refresh_token` is still returned for API clients (backward compatibility).
+    Browser clients should ignore it: the same token is set as an HttpOnly cookie.
+    """
+
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
 
 
 class RefreshTokenRequest(BaseModel):
-    refresh_token: str
+    refresh_token: str | None = None

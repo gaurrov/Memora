@@ -99,10 +99,9 @@ export default function SignupPage() {
         password: data.password,
       })
 
-      const { access_token, refresh_token } = loginResponse.data
-
+      // The refresh token arrives as an HttpOnly cookie; only the access token is kept, in memory.
       const { useAuthStore } = await import("@/stores/auth-store")
-      useAuthStore.getState().setTokens(access_token, refresh_token)
+      useAuthStore.getState().setAccessToken(loginResponse.data.access_token)
 
       const profileResponse = await apiClient.get("/users/profile")
       useAuthStore.getState().setUser(profileResponse.data)

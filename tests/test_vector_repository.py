@@ -16,7 +16,7 @@ from qdrant_client import QdrantClient
 
 from src.core.config import settings
 from src.rag.splitters.text_splitter import TextChunk
-from src.repositories.vector_repository import SearchResult, VectorRepository
+from src.repositories.vector_repository import SearchResult, VectorRepository, point_id_for
 from src.vectorstore.collection_manager import ensure_collection
 
 DIM = settings.EMBEDDING_DIMENSION
@@ -62,14 +62,16 @@ def _scroll_all(client: QdrantClient) -> list:
 class TestCollectionProvisioning:
     def test_collection_created_with_cosine_and_correct_dim(self, qdrant_client):
         info = qdrant_client.get_collection(settings.QDRANT_COLLECTION_NAME)
-        vectors_config = info.config.params.vectors
+        vectors_config = info.config.params.vectors["dense"]
         assert vectors_config.size == DIM
         assert vectors_config.distance.value == "Cosine"
+        sparse = info.config.params.sparse_vectors["sparse"]
+        assert sparse.modifier.value == "idf"
 
     def test_ensure_collection_is_idempotent(self, qdrant_client):
         ensure_collection(qdrant_client)  # second call must not raise
         info = qdrant_client.get_collection(settings.QDRANT_COLLECTION_NAME)
-        assert info.config.params.vectors.size == DIM
+        assert info.config.params.vectors["dense"].size == DIM
 
     def test_payload_indexes_registered_without_error(self, qdrant_client):
         # Local mode reports indexes as no-ops, but the provisioning path
@@ -315,3 +317,152 @@ class TestSearch:
         user_a, _, _, _ = self._seed_two_users(repo)
         stranger = uuid.uuid4()
         assert repo.search(_vector(1), stranger, limit=10) == []
+
+
+class TestDeterministicPointIds:
+    def test_ids_are_derived_from_document_and_chunk_index(self, repo, qdrant_client):
+        user_id, doc_id = uuid.uuid4(), uuid.uuid4()
+        repo.upsert_chunks(user_id, doc_id, "a.txt", [_chunk(0, 1, "a0"), _chunk(1, 1, "a1")], [_vector(1), _vector(2)])
+
+        ids = {str(p.id) for p in _scroll_all(qdrant_client)}
+        assert ids == {point_id_for(doc_id, 0), point_id_for(doc_id, 1)}
+
+    def test_retry_with_same_chunks_does_not_duplicate(self, repo, qdrant_client):
+        user_id, doc_id = uuid.uuid4(), uuid.uuid4()
+        chunks = [_chunk(0, 1, "a0"), _chunk(1, 1, "a1")]
+        vectors = [_vector(1), _vector(2)]
+
+        repo.upsert_chunks(user_id, doc_id, "a.txt", chunks, vectors)
+        first = {str(p.id) for p in _scroll_all(qdrant_client)}
+        repo.upsert_chunks(user_id, doc_id, "a.txt", chunks, vectors)
+        second = {str(p.id) for p in _scroll_all(qdrant_client)}
+
+        assert first == second
+        assert repo.count_by_document(doc_id, user_id) == 2
+
+    def test_delete_then_shorter_reupload_leaves_no_stale_points(self, repo):
+        user_id, doc_id = uuid.uuid4(), uuid.uuid4()
+        repo.upsert_chunks(
+            user_id, doc_id, "a.txt",
+            [_chunk(0, 1, "a0"), _chunk(1, 1, "a1"), _chunk(2, 1, "a2")],
+            [_vector(1), _vector(2), _vector(3)],
+        )
+
+        repo.delete_by_document(doc_id, user_id)
+        repo.upsert_chunks(user_id, doc_id, "a.txt", [_chunk(0, 1, "a0")], [_vector(1)])
+
+        assert repo.count_by_document(doc_id, user_id) == 1
+
+
+class TestLegacyLayout:
+    """Collections created before hybrid search keep a single unnamed vector."""
+
+    @pytest.fixture
+    def legacy_client(self):
+        client = QdrantClient(":memory:")
+        ensure_collection(client, hybrid=False)
+        return client
+
+    def test_legacy_upsert_and_dense_search_ignore_query_text(self, legacy_client):
+        repo = VectorRepository(legacy_client)
+        user, doc = uuid.uuid4(), uuid.uuid4()
+        repo.upsert_chunks(user, doc, "a.txt", [_chunk(0, 1, "ERR-4021 timeout")], [_vector(1)])
+
+        results = repo.search(_vector(1), user, query_text="ERR-4021", limit=5)
+
+        assert len(results) == 1
+        assert results[0].rank_score is None
+        assert results[0].score == pytest.approx(1.0, abs=1e-5)
+
+    def test_legacy_schema_is_detected_once_and_cached(self, legacy_client):
+        repo = VectorRepository(legacy_client)
+        assert repo._is_hybrid() is False
+        assert repo._hybrid is False
+
+
+class TestHybridSearch:
+    @pytest.fixture
+    def hybrid_repo(self, qdrant_client):
+        repo = VectorRepository(qdrant_client)
+        user, other = uuid.uuid4(), uuid.uuid4()
+        doc = uuid.uuid4()
+        repo.upsert_chunks(user, doc, "runbook.md", [
+            _chunk(0, 1, "Incident ERR-4021 means the payments KMS key expired."),
+            _chunk(1, 1, "General guidance on retry budgets and backoff."),
+            _chunk(2, 2, "Escalate LX-88213 failures to the platform on-call."),
+        ], [_vector(10), _vector(11), _vector(12)])
+        repo.upsert_chunks(other, uuid.uuid4(), "theirs.md", [
+            _chunk(0, 1, "ERR-4021 belongs to another tenant."),
+        ], [_vector(10)])
+        return repo, user
+
+    def test_sparse_only_exact_id_match_is_returned_with_dense_score(self, hybrid_repo, monkeypatch):
+        repo, user = hybrid_repo
+        monkeypatch.setattr(settings, "HYBRID_SPARSE_ONLY_MIN_DENSE_SCORE", 0.0)
+        # Query vector is unrelated to chunk 0 (dense score well below any threshold),
+        # but the exact identifier must still surface via the sparse prefetch.
+        results = repo.search(_vector(99), user, query_text="ERR-4021", limit=3, score_threshold=0.9)
+
+        assert results[0].chunk_index == 0
+        assert results[0].rank_score is not None
+        assert results[0].score < 0.9
+        assert results[0].score == pytest.approx(
+            float(np.dot(_vector(99), _vector(10))), abs=1e-4
+        )
+
+    def test_results_are_fused_in_rank_order_and_scoped_to_user(self, hybrid_repo):
+        repo, user = hybrid_repo
+        results = repo.search(_vector(11), user, query_text="retry backoff", limit=5)
+
+        assert [r.chunk_index for r in results][0] == 1
+        assert all(r.user_id == str(user) for r in results)
+        assert [r.rank_score for r in results] == sorted((r.rank_score for r in results), reverse=True)
+
+    def test_dense_threshold_applies_only_to_dense_prefetch(self, hybrid_repo):
+        repo, user = hybrid_repo
+        dense_only = repo.search(_vector(11), user, limit=5, score_threshold=0.99)
+        hybrid = repo.search(_vector(11), user, query_text="LX-88213", limit=5, score_threshold=0.99)
+
+        assert [r.chunk_index for r in dense_only] == [1]
+        # Chunk 2 is sparse-only with dense cosine ~0, below the 0.40 sparse-only floor: dropped.
+        assert [r.chunk_index for r in hybrid] == [1]
+
+    def test_sparse_only_hit_below_floor_is_dropped(self, hybrid_repo):
+        repo, user = hybrid_repo
+        results = repo.search(_vector(99), user, query_text="ERR-4021", limit=3, score_threshold=0.46)
+
+        assert results == []
+
+    def test_sparse_only_hit_above_floor_is_kept(self, hybrid_repo, monkeypatch):
+        repo, user = hybrid_repo
+        dense = float(np.dot(_vector(11), _vector(10)))
+        monkeypatch.setattr(settings, "HYBRID_SPARSE_ONLY_MIN_DENSE_SCORE", dense - 0.01)
+        results = repo.search(_vector(11), user, query_text="ERR-4021", limit=3, score_threshold=0.99)
+
+        assert {r.chunk_index for r in results} == {0, 1}
+        assert all(r.score >= dense - 0.01 for r in results)
+
+    def test_no_indexable_query_text_falls_back_to_dense(self, hybrid_repo):
+        repo, user = hybrid_repo
+        results = repo.search(_vector(11), user, query_text="the of and", limit=5)
+
+        assert results and all(r.rank_score is None for r in results)
+
+    def test_filters_apply_to_both_prefetches(self, hybrid_repo):
+        repo, user = hybrid_repo
+        results = repo.search(_vector(10), user, query_text="ERR-4021", page_number=2, limit=5)
+
+        assert [r.chunk_index for r in results] == [2]
+
+
+class TestHybridEmptyCollection:
+    def test_hybrid_search_on_empty_collection_returns_empty(self, qdrant_client):
+        repo = VectorRepository(qdrant_client)
+
+        assert repo.search(_vector(1), uuid.uuid4(), query_text="ERR-4021", limit=5) == []
+
+    def test_user_without_documents_gets_empty_hybrid_results(self, qdrant_client):
+        repo = VectorRepository(qdrant_client)
+        repo.upsert_chunks(uuid.uuid4(), uuid.uuid4(), "a.txt", [_chunk(0, 1, "ERR-4021 here")], [_vector(2)])
+
+        assert repo.search(_vector(2), uuid.uuid4(), query_text="ERR-4021", limit=5) == []

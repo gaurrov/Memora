@@ -50,6 +50,8 @@ export interface ChatSource {
   filename: string;
   page: number | null;
   chunk_index: number;
+  /** Number of this source's [n] marker in the answer; absent on pre-citation messages. */
+  citation?: number | null;
 }
 
 /**
@@ -63,6 +65,7 @@ export interface SourceRef {
   chunk_index: number;
   score: number;
   snippet: string;
+  citation?: number | null;
 }
 
 /** Mirrors MessageResponse from GET /conversations/{id}. */

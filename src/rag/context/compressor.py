@@ -4,9 +4,9 @@ Context compression.
 Retrieved chunks are compressed before they go into the prompt so the
 prompt stays within a strict character budget (`CONTEXT_MAX_CHARACTERS`):
 
-1. Sort by similarity score, highest first (Qdrant already returns them
-   that way, but ordering is enforced here so the compressor is correct
-   regardless of its input order).
+1. Sort highest first by `rank_score` when set (hybrid RRF order), otherwise
+   by `score` (dense cosine). Stable, so ties keep the input order. Ordering is
+   enforced here so the compressor is correct regardless of its input order.
 2. Drop near-duplicate chunks (`CONTEXT_DEDUPE_THRESHOLD`) — overlapping
    chunks from the same document often repeat content, and the duplicates
    contribute nothing but tokens.
@@ -63,7 +63,9 @@ class ContextCompressor:
         if not results:
             return CompressedContext(chunks=[], total_characters=0, truncated=False)
 
-        sorted_results = sorted(results, key=lambda r: r.score, reverse=True)
+        sorted_results = sorted(
+            results, key=lambda r: r.score if r.rank_score is None else r.rank_score, reverse=True
+        )
         deduped = self._dedupe(sorted_results)
 
         chunks: list[ContextChunk] = []
