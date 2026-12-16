@@ -14,6 +14,7 @@ import pytest
 
 from src.core.config import settings
 from src.services import document_service as document_service_module
+from src.utils.file_utils import validate_magic_bytes as real_validate_magic_bytes
 
 API_PREFIX = settings.API_V1_PREFIX
 
@@ -204,3 +205,62 @@ class TestDelete:
         # Confirm it's still there for the rightful owner.
         get_response = client.get(f"{API_PREFIX}/documents/{document_id}", headers=headers_a)
         assert get_response.status_code == 200
+
+
+class TestUploadContentValidation:
+    @pytest.fixture
+    def upload_dir(self, tmp_path, monkeypatch):
+        """Real magic-byte validation, with storage isolated to tmp_path."""
+        monkeypatch.setattr(document_service_module, "validate_magic_bytes", real_validate_magic_bytes)
+        monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        ("filename", "content", "content_type"),
+        [
+            ("fake.pdf", b"fake pdf content", "application/pdf"),
+            ("fake.docx", b"fake docx content", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("binary.txt", b"hello\x00\x01\x02", "text/plain"),
+        ],
+    )
+    def test_spoofed_content_rejected_with_415_and_no_orphan(self, client, upload_dir, filename, content, content_type):
+        headers = _register_and_login(client)
+        response = client.post(
+            f"{API_PREFIX}/documents/upload",
+            headers=headers,
+            files={"file": (filename, io.BytesIO(content), content_type)},
+        )
+        assert response.status_code == 415
+        assert list(upload_dir.glob("*/*")) == []
+
+    def test_empty_upload_leaves_no_orphan_directory(self, client, upload_dir):
+        headers = _register_and_login(client)
+        response = client.post(
+            f"{API_PREFIX}/documents/upload",
+            headers=headers,
+            files={"file": ("empty.txt", io.BytesIO(b""), "text/plain")},
+        )
+        assert response.status_code == 400
+        assert list(upload_dir.glob("*/*")) == []
+
+    def test_valid_pdf_accepted(self, client, upload_dir):
+        headers = _register_and_login(client)
+        response = client.post(
+            f"{API_PREFIX}/documents/upload",
+            headers=headers,
+            files={"file": ("real.pdf", io.BytesIO(b"%PDF-1.4 body"), "application/pdf")},
+        )
+        assert response.status_code == 202
+        assert response.json()["file_type"] == "pdf"
+        assert len(list(upload_dir.glob("*/*"))) == 1
+
+    def test_html_with_bom_and_leading_whitespace_accepted(self, client, upload_dir):
+        headers = _register_and_login(client)
+        content = b"\xef\xbb\xbf \n<!DOCTYPE html><html><body>Hi</body></html>"
+        response = client.post(
+            f"{API_PREFIX}/documents/upload",
+            headers=headers,
+            files={"file": ("page.html", io.BytesIO(content), "text/html")},
+        )
+        assert response.status_code == 202
+        assert response.json()["file_type"] == "html"

@@ -161,3 +161,43 @@ class TestSingletonModel:
         service = EmbeddingService(model=fake_model)
         service.embed_documents(["text"])
         assert service.model is fake_model
+
+
+@pytest.fixture
+def default_model(monkeypatch):
+    fake = _FakeModel()
+    monkeypatch.setattr(embedding_module, "SentenceTransformer", lambda name, **kwargs: fake)
+    monkeypatch.setattr(settings, "EMBEDDING_REDIS_CACHE_ENABLED", False)
+    embedding_module.clear_model_cache()
+    yield fake
+    embedding_module.clear_model_cache()
+
+
+class TestProcessWideL1:
+    def test_default_model_instances_share_l1(self, default_model):
+        EmbeddingService().embed_documents(["shared text"])
+        EmbeddingService().embed_documents(["shared text"])
+        assert default_model.encode_calls == [["shared text"]]
+
+    def test_default_model_instances_share_query_cache(self, default_model):
+        EmbeddingService().embed_query("hello")
+        EmbeddingService().embed_query("hello")
+        assert len(default_model.encode_calls) == 1
+
+    def test_clear_model_cache_clears_shared_l1(self, default_model):
+        EmbeddingService().embed_documents(["x"])
+        embedding_module.clear_model_cache()
+        EmbeddingService().embed_documents(["x"])
+        assert default_model.encode_calls == [["x"], ["x"]]
+
+    def test_injected_model_instances_do_not_share_l1(self):
+        first, second = _FakeModel(), _FakeModel()
+        EmbeddingService(model=first).embed_documents(["text"])
+        EmbeddingService(model=second).embed_documents(["text"])
+        assert first.encode_calls == [["text"]]
+        assert second.encode_calls == [["text"]]
+
+    def test_explicit_cache_size_uses_private_cache(self, default_model):
+        EmbeddingService().embed_documents(["y"])
+        EmbeddingService(cache_size=8).embed_documents(["y"])
+        assert default_model.encode_calls == [["y"], ["y"]]

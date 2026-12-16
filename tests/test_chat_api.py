@@ -6,6 +6,8 @@ results) so the tests stay offline and fast; the conversation endpoints
 (GET/DELETE) run against the real ConversationService and repositories to
 prove HTTP-level multi-user isolation.
 """
+import asyncio
+import threading
 import uuid
 
 import pytest
@@ -649,3 +651,83 @@ class TestChatStreamEndpoint:
         assert response.status_code == 200
         real_user_id = _user_id(db_session, "jane@example.com")
         assert streaming_rag.calls[0]["user_id"] == str(real_user_id)
+
+
+# ---------------------------------------------------------------------------
+# Event-loop offloading and SSE wire format
+# ---------------------------------------------------------------------------
+class _ProbeStreamingRAGService:
+    """Records the thread driving answer_stream and whether an asyncio loop runs there."""
+
+    def __init__(self, raise_llm_after_first=False):
+        self.thread_id = None
+        self.loop_running = None
+        self.raise_llm_after_first = raise_llm_after_first
+
+    def answer_stream(self, question, user_id, conversation_id=None):
+        self.thread_id = threading.get_ident()
+        try:
+            asyncio.get_running_loop()
+            self.loop_running = True
+        except RuntimeError:
+            self.loop_running = False
+        yield {"type": "token", "content": "Hi"}
+        if self.raise_llm_after_first:
+            from src.core.exceptions import LLMException
+
+            raise LLMException("boom")
+        yield {
+            "type": "sources",
+            "sources": [
+                {"document_id": "d1", "filename": "a.txt", "page": 2, "chunk_index": 0}
+            ],
+        }
+
+
+@pytest.fixture
+def probe_rag(client):
+    from src.api.deps import get_rag_service
+
+    fake = _ProbeStreamingRAGService()
+    client.app.dependency_overrides[get_rag_service] = lambda: fake
+    yield fake
+    client.app.dependency_overrides.clear()
+
+
+class TestChatStreamOffloading:
+    def test_stream_generator_runs_off_event_loop_thread(self, client, probe_rag):
+        headers = _register_and_login(client)
+        response = client.post(
+            f"{API_PREFIX}/chat/stream", json={"message": "hello"}, headers=headers
+        )
+        assert response.status_code == 200
+        assert probe_rag.loop_running is False
+        assert probe_rag.thread_id != threading.get_ident()
+
+    def test_stream_sse_wire_format_is_unchanged(self, client, probe_rag):
+        headers = _register_and_login(client)
+        response = client.post(
+            f"{API_PREFIX}/chat/stream", json={"message": "hello"}, headers=headers
+        )
+        assert response.text == (
+            'data: {"type": "token", "content": "Hi"}\n\n'
+            'data: {"type": "sources", "sources": [{"document_id": "d1", '
+            '"filename": "a.txt", "page": 2, "chunk_index": 0}]}\n\n'
+        )
+
+    def test_stream_llm_exception_mid_stream_maps_to_error_event(self, client):
+        from src.api.deps import get_rag_service
+
+        fake = _ProbeStreamingRAGService(raise_llm_after_first=True)
+        client.app.dependency_overrides[get_rag_service] = lambda: fake
+        try:
+            headers = _register_and_login(client)
+            response = client.post(
+                f"{API_PREFIX}/chat/stream", json={"message": "hello"}, headers=headers
+            )
+        finally:
+            client.app.dependency_overrides.clear()
+        assert _parse_sse(response.text) == [
+            {"type": "token", "content": "Hi"},
+            {"type": "error", "content": "LLM generation failed."},
+        ]

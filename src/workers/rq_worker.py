@@ -10,48 +10,66 @@ Design:
   The FastAPI app calls ``dispatch_to_rq(document_id)`` which pushes the
   job onto Redis.  A separate worker process picks it up, calls
   ``process_document_task(document_id)``, and stores the result.
+
+  RQ gets its OWN Redis connection: the shared cache client
+  (``src.core.redis_client.get_redis``) uses ``decode_responses=True``
+  (RQ stores pickled binary payloads) and a ~1s socket timeout (RQ's
+  worker blocks on BLPOP for minutes), both of which break RQ.
 """
 import logging
-import signal
 import sys
 from functools import lru_cache
+from uuid import UUID
 
-from rq import Queue, Worker
+from redis import Redis
+from rq import Queue, Retry, Worker
 
 from src.core.config import settings
 
 logger = logging.getLogger("second_brain.workers.rq")
 
+# Backoff between retries of a failed ingestion job (seconds).
+_RETRY_INTERVALS = [10, 60, 300]
+
 
 @lru_cache(maxsize=1)
-def rq_queue() -> Queue:
-    """Process-wide RQ Queue singleton backed by the app's Redis."""
-    from src.core.redis_client import get_redis
-
-    redis = get_redis()
-    if redis is None:
-        raise RuntimeError(
-            "Redis is required for TASK_WORKER=rq but REDIS_ENABLED=false."
-        )
-    return Queue(
-        name=settings.RQ_QUEUE_NAME,
-        is_async=True,
-        connection=redis,
+def rq_connection() -> Redis:
+    """Dedicated binary-safe Redis connection for RQ (no read timeout)."""
+    if not settings.REDIS_ENABLED:
+        raise RuntimeError("Redis is required for TASK_WORKER=rq but REDIS_ENABLED=false.")
+    return Redis.from_url(
+        settings.REDIS_URL,
+        socket_connect_timeout=settings.REDIS_SOCKET_TIMEOUT_SECONDS,
+        socket_keepalive=True,
+        health_check_interval=30,
     )
 
 
-def dispatch_to_rq(document_id) -> None:
+@lru_cache(maxsize=1)
+def rq_queue() -> Queue:
+    """Process-wide RQ Queue singleton."""
+    return Queue(name=settings.RQ_QUEUE_NAME, connection=rq_connection())
+
+
+def dispatch_to_rq(document_id: UUID) -> None:
     """
     Enqueue ``process_document_task(document_id)`` onto the RQ queue.
+
+    The job id is derived from the document id, so a duplicate dispatch for
+    the same document is deduplicated by RQ instead of ingesting twice.
     """
     from src.services.ingestion_service import process_document_task
 
-    queue = rq_queue()
-    job = queue.enqueue(
+    job = rq_queue().enqueue(
         process_document_task,
         document_id,
+        job_id=f"ingest-{document_id}",
         job_timeout=settings.RQ_DEFAULT_TIMEOUT,
         result_ttl=settings.RQ_RESULT_TTL,
+        retry=Retry(
+            max=settings.RQ_MAX_RETRIES,
+            interval=_RETRY_INTERVALS[: max(settings.RQ_MAX_RETRIES, 1)],
+        ),
     )
     logger.info(
         "Enqueued document %s as RQ job %s (queue=%s)",
@@ -62,34 +80,23 @@ def dispatch_to_rq(document_id) -> None:
 def run_rq_worker() -> None:
     """
     Entry point for the RQ worker process.
-    """
-    from src.core.redis_client import get_redis
 
-    redis = get_redis()
-    if redis is None:
-        logger.error("Redis is required for RQ worker but REDIS_ENABLED=false")
+    RQ installs its own SIGINT/SIGTERM handlers (warm shutdown: finish the
+    current job, then exit) and auto-generates a unique worker name, so
+    multiple replicas can run side by side.
+    """
+    try:
+        connection = rq_connection()
+    except RuntimeError as exc:
+        logger.error("%s", exc)
         sys.exit(1)
 
-    queue = Queue(name=settings.RQ_QUEUE_NAME, connection=redis)
-    worker = Worker(
-        queues=[queue],
-        connection=redis,
-        name=f"secondbrain-worker-{settings.RQ_QUEUE_NAME}",
-    )
-
-    def _shutdown(signum, frame):
-        logger.info("Received signal %s, shutting down worker...", signum)
-        worker.handle_force_stop()
-
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-
+    worker = Worker([Queue(name=settings.RQ_QUEUE_NAME, connection=connection)], connection=connection)
     logger.info(
-        "Starting RQ worker on queue '%s' (timeout=%ds)",
-        settings.RQ_QUEUE_NAME,
-        settings.RQ_DEFAULT_TIMEOUT,
+        "Starting RQ worker %s on queue '%s' (timeout=%ds)",
+        worker.name, settings.RQ_QUEUE_NAME, settings.RQ_DEFAULT_TIMEOUT,
     )
     worker.work()
 
 
-__all__ = ["rq_queue", "dispatch_to_rq", "run_rq_worker"]
+__all__ = ["rq_connection", "rq_queue", "dispatch_to_rq", "run_rq_worker"]

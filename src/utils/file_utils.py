@@ -21,6 +21,7 @@ from src.core.constants import (
     ALLOWED_EXTENSIONS,
     MAGIC_BYTES,
     MAGIC_BYTES_READ_SIZE,
+    TEXT_TYPES,
     FileType,
 )
 from src.core.exceptions import (
@@ -95,27 +96,34 @@ def validate_file_type(filename: str, content_type: str | None) -> FileType:
 
 def validate_magic_bytes(file_path: Path, expected_type: FileType) -> None:
     """
-    Read the first N bytes of the saved file and verify them against
-    expected magic signatures. This is a defense-in-depth check that
-    runs AFTER the file is on disk (during the upload flow, the header
-    wasn't available to sniff from the UploadFile). Formats without
-    reliable magic bytes (TXT, Markdown, CSV) are silently skipped.
+    Sniff the head of the saved file (runs AFTER it is on disk, so the
+    header is read from disk rather than the UploadFile stream):
+      - PDF/DOCX: the signature is REQUIRED and must match the declared type.
+      - HTML: no signature required (BOM, whitespace, comments, fragments
+        are all valid), but a PDF/DOCX payload is rejected.
+      - TXT/Markdown/CSV: a PDF/DOCX payload or any NUL byte in the head
+        (binary masquerading as text) is rejected.
+    Fails closed if the header cannot be read.
     """
-    signatures = MAGIC_BYTES.get(expected_type, [])
-    if not signatures:
-        return
-
     try:
-        header = file_path.read_bytes()[:MAGIC_BYTES_READ_SIZE]
+        with file_path.open("rb") as fh:
+            header = fh.read(MAGIC_BYTES_READ_SIZE)
     except OSError as exc:
-        logger.warning("Could not read header for magic-byte check: %s", exc)
-        return
+        raise UnsupportedFileTypeException("Could not read the uploaded file for content validation.") from exc
 
     detected = detect_file_type_by_magic(header)
-    if detected is not None and detected != expected_type:
+    if expected_type in MAGIC_BYTES:
+        if detected is not expected_type:
+            raise UnsupportedFileTypeException(
+                f"File content does not match declared type {expected_type.value.upper()}."
+            )
+    elif detected is not None:
         raise UnsupportedFileTypeException(
-            f"File content does not match declared type {expected_type.value.upper()}. "
-            f"Detected type: {detected.value}."
+            f"File content is {detected.value.upper()} but was declared as {expected_type.value.upper()}."
+        )
+    elif expected_type in TEXT_TYPES and b"\x00" in header:
+        raise UnsupportedFileTypeException(
+            f"Binary content is not allowed in a {expected_type.value.upper()} file."
         )
 
 

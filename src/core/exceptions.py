@@ -88,6 +88,11 @@ class ConversationNotFoundException(AppException):
         super().__init__(message)
 
 
+class InvalidQuestionException(AppException):
+    def __init__(self, message: str = "Question cannot be empty."):
+        super().__init__(message)
+
+
 class PromptInjectionException(AppException):
     def __init__(
         self,

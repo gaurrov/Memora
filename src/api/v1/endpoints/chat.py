@@ -31,39 +31,17 @@ Event types:
                  array is empty when the answer is a refusal (insufficient
                  context).
 
-  ``error``    — Emitted on LLM or retrieval failure.  The stream is
-                 closed after this event.  ``content`` contains a
-                 human-readable error message.
+  ``error``    — Emitted on LLM failure (``LLM generation failed.``) or any
+                 other unexpected failure (``An unexpected error occurred.``).
+                 The stream ends after this event.
 
-Frontend usage (JavaScript):
-
-  const es = new EventSource(url);          // or use fetch() + ReadableStream
-  const source = new EventSource('/api/v1/chat/stream');
-  // For POST with body, use fetch():
-  const res = await fetch('/api/v1/chat/stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ...' },
-    body: JSON.stringify({ message: '...' }),
-  });
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const text = decoder.decode(value);
-    for (const line of text.split('\\n')) {
-      if (line.startsWith('data: ')) {
-        const event = JSON.parse(line.slice(6));
-        if (event.type === 'token') appendToUI(event.content);
-        if (event.type === 'sources') showCitations(event.sources);
-        if (event.type === 'error') showError(event.content);
-      }
-    }
-  }
+The endpoint is POST, so clients must read the body with ``fetch()`` and a
+ReadableStream rather than ``EventSource``.
 """
 import json
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -91,6 +69,8 @@ from src.services.conversation_service import ConversationService
 from src.services.rag_service import RAGService
 
 router = APIRouter(tags=["Chat"])
+
+_END = object()  # sentinel: next() on an exhausted sync generator
 
 
 @router.post(
@@ -162,12 +142,17 @@ async def stream_answer(
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
     async def _event_generator():
+        # answer_stream is sync and blocking (embeddings, Qdrant, Groq, DB
+        # writes), so every next()/close() runs in a worker thread. The
+        # Session is only touched sequentially, never concurrently.
+        events = None
         try:
-            for event in rag_service.answer_stream(
+            events = rag_service.answer_stream(
                 request.message,
                 user_id=current_user.id,
                 conversation_id=request.conversation_id,
-            ):
+            )
+            while (event := await anyio.to_thread.run_sync(next, events, _END)) is not _END:
                 # If the client disconnected, stop generating.
                 if await raw_request.is_disconnected():
                     break
@@ -177,11 +162,14 @@ async def stream_answer(
         except Exception:
             yield _sse({"type": "error", "content": "An unexpected error occurred."})
         finally:
-            # Streaming can outlive the request-scoped dependency teardown
-            # (middleware + StreamingResponse), so close the DB session
-            # here as well — this releases its transaction back to the
-            # pool on every exit path, including client disconnects.
-            db.close()
+            # Shielded so cleanup completes even if the response task is
+            # cancelled. close() runs the generator's finally blocks off-loop;
+            # db.close() releases the transaction on every exit path, since
+            # streaming can outlive the request-scoped dependency teardown.
+            with anyio.CancelScope(shield=True):
+                if events is not None:
+                    await anyio.to_thread.run_sync(events.close)
+                await anyio.to_thread.run_sync(db.close)
 
     return StreamingResponse(
         _event_generator(),

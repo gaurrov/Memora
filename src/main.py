@@ -36,6 +36,7 @@ from src.core.exceptions import (
     FileTooLargeException,
     InactiveUserException,
     InvalidCredentialsException,
+    InvalidQuestionException,
     InvalidTokenException,
     LLMException,
     PromptInjectionException,
@@ -326,6 +327,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(PromptInjectionException)
     async def prompt_injection_handler(request: Request, exc: PromptInjectionException):
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": exc.message})
+
+    @app.exception_handler(InvalidQuestionException)
+    async def invalid_question_handler(request: Request, exc: InvalidQuestionException):
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": exc.message})
 
     @app.exception_handler(LLMException)

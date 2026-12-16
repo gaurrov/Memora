@@ -19,9 +19,23 @@ Injection defense by construction:
   cite provenance without leaking anything across users (chunks are
   already user-scoped before they reach this module).
 """
+import re
 from dataclasses import dataclass
 
 from src.rag.context.compressor import CompressedContext
+
+# Opening "<" of any reserved delimiter tag (<context>, </source ...>, ...).
+_RESERVED_TAG = re.compile(r"<(?=\s*/?\s*(?:context|source|question|history)\b)", re.IGNORECASE)
+
+
+def neutralize_delimiters(text: str) -> str:
+    """Escape reserved delimiter tags in untrusted text.
+
+    Chunk content, filenames, history, and the question are all untrusted;
+    without this, a document containing ``</context>`` could close the
+    untrusted-data envelope and smuggle text into the instruction area.
+    """
+    return _RESERVED_TAG.sub("&lt;", text)
 
 # The exact reply the model must give (verbatim) when the context doesn't
 # contain enough information. Kept as a constant so the service can reuse
@@ -63,6 +77,8 @@ class HistoryItem:
 
     role: str
     content: str
+    # Provenance of an assistant answer; read by QueryRouter, never rendered into the prompt.
+    retrieval_metadata: list[dict] | None = None
 
 
 class PromptBuilder:
@@ -91,7 +107,7 @@ class PromptBuilder:
         sections: list[str] = []
         if history:
             sections.append(self._format_history(history))
-        sections.append(f"{QUESTION_OPEN}\n{question}\n{QUESTION_CLOSE}")
+        sections.append(self._format_question(question))
         user_prompt = "\n\n".join(sections)
         return CONVERSATIONAL_SYSTEM_PROMPT, user_prompt
 
@@ -110,8 +126,12 @@ class PromptBuilder:
         if history:
             sections.append(self._format_history(history))
 
-        sections.append(f"{QUESTION_OPEN}\n{question}\n{QUESTION_CLOSE}")
+        sections.append(self._format_question(question))
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _format_question(question: str) -> str:
+        return f"{QUESTION_OPEN}\n{neutralize_delimiters(question)}\n{QUESTION_CLOSE}"
 
     @staticmethod
     def _format_context(context: CompressedContext) -> str:
@@ -119,12 +139,13 @@ class PromptBuilder:
         for chunk in context.chunks:
             metadata = f'document_id="{chunk.document_id}"'
             if chunk.filename:
-                metadata += f' filename="{chunk.filename}"'
+                filename = neutralize_delimiters(chunk.filename).replace('"', "&quot;")
+                metadata += f' filename="{filename}"'
             if chunk.page_number is not None:
                 metadata += f" page={chunk.page_number}"
             metadata += f" score={chunk.score:.4f}"
             lines.append(f"<source {metadata}>")
-            lines.append(chunk.content)
+            lines.append(neutralize_delimiters(chunk.content))
             lines.append("</source>")
         lines.append(CONTEXT_CLOSE)
         return "\n".join(lines)
@@ -133,6 +154,6 @@ class PromptBuilder:
     def _format_history(history: list[HistoryItem]) -> str:
         lines = [HISTORY_OPEN]
         for item in history:
-            lines.append(f"[{item.role}]: {item.content}")
+            lines.append(f"[{item.role}]: {neutralize_delimiters(item.content)}")
         lines.append(HISTORY_CLOSE)
         return "\n".join(lines)

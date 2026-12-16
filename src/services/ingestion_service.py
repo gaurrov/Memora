@@ -135,8 +135,6 @@ class IngestionService:
                 " ".join(f"{k}={v:.2f}s" for k, v in step_timings.items()),
             )
 
-        except DocumentProcessingException:
-            raise
         except Exception as exc:  # noqa: BLE001 - intentionally broad: this is a terminal error boundary
             total_time = time.perf_counter() - pipeline_start
             ingestion_documents_total.labels(status="failed").inc()
@@ -192,7 +190,17 @@ def process_document_task(document_id: UUID) -> None:
             logger.warning("process_document_task: document %s no longer exists", document_id)
             return
 
-        service = build_ingestion_service(db)
+        try:
+            service = build_ingestion_service(db)
+        except Exception as exc:  # noqa: BLE001 - terminal boundary: setup failures must not leave the row PENDING
+            logger.exception("Document %s setup FAILED: %s", document_id, exc)
+            DocumentRepository(db).update_status(
+                document,
+                ProcessingStatus.FAILED,
+                chunk_count=0,
+                error_message=str(exc)[:2000],
+            )
+            return
         service.process_document(document)
     finally:
         db.close()

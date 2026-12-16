@@ -5,7 +5,9 @@ import { useRouter } from "next/navigation"
 import { ChevronUp, LogOut, Settings, UserRound } from "lucide-react"
 
 import { useAuthStore } from "@/stores/auth-store"
+import { useChatStore } from "@/stores/chat-store"
 import { useDocumentsStore } from "@/stores/documents-store"
+import { signOutEverywhere } from "@/lib/api"
 import { buttonVariants } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -31,8 +33,10 @@ export function UserMenu({ className }: { className?: string }) {
   const displayName = user?.username ?? "Guest"
   const email = user?.email ?? "Not signed in"
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await signOutEverywhere()
     logout()
+    useChatStore.getState().reset()
     useDocumentsStore.getState().reset()
     router.push("/login")
   }

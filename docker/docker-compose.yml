@@ -1,38 +1,70 @@
 # ---------------------------------------------------------------------------
-# Local / production Docker Compose — Second Brain RAG
+# Local / production Docker Compose - Second Brain RAG
 # ---------------------------------------------------------------------------
-# Usage:
-#   cp .env.example .env          # fill in secrets (GROQ_API_KEY, JWT_SECRET_KEY)
-#   docker compose up --build -d
+# Usage (run from docker/):
+#   cp .env.example ../.env       # set GROQ_API_KEY, JWT_SECRET_KEY, POSTGRES_PASSWORD
+#   cd docker && docker compose --env-file ../.env up --build -d
 #
-# Secrets (GROQ_API_KEY, JWT_SECRET_KEY, POSTGRES_PASSWORD) are read from
-# the host's .env file via `env_file:` below.  They are NEVER committed to
-# git and never appear in the compose file itself.
+# `--env-file ../.env` is REQUIRED: compose otherwise reads docker/.env, not the
+# repo-root .env. It supplies ${VAR} interpolation for postgres credentials.
+# App services read ../.env via `env_file:` (paths resolve relative to this file).
+# Secrets are never written into this file.
+#
+# Production: do not publish 5432 (postgres), 6379 (redis) or 6333 (qdrant) to
+# the host. Remove those `ports:` entries so services talk only on the internal
+# compose network, and put the app behind a TLS reverse proxy.
 # ---------------------------------------------------------------------------
+
+x-app-base: &app-base
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile
+  restart: unless-stopped
+  env_file:
+    - ../.env
+  environment:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: 5432
+    QDRANT_HOST: qdrant
+    QDRANT_PORT: 6333
+    REDIS_URL: redis://redis:6379/0
+    REDIS_ENABLED: "true"
+    CACHE_ENABLED: "true"
+    RATE_LIMIT_ENABLED: "true"
+    TASK_WORKER: rq
+    APP_ENV: production
+    UPLOAD_DIR: /app/storage/uploads
+  depends_on:
+    postgres:
+      condition: service_healthy
+    qdrant:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
 
 services:
   # ---------------------------------------------------------------------------
-  # PostgreSQL
+  # PostgreSQL (credentials interpolated from ../.env via --env-file)
   # ---------------------------------------------------------------------------
   postgres:
     image: postgres:15-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: secondbrain
-      POSTGRES_PASSWORD: change_me
-      POSTGRES_DB: secondbrain_db
+      POSTGRES_USER: ${POSTGRES_USER:-secondbrain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in ../.env}
+      POSTGRES_DB: ${POSTGRES_DB:-secondbrain_db}
     ports:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U secondbrain -d secondbrain_db"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   # ---------------------------------------------------------------------------
-  # Qdrant — vector store
+  # Qdrant - vector store
   # ---------------------------------------------------------------------------
   qdrant:
     image: qdrant/qdrant:v1.11.3
@@ -48,7 +80,7 @@ services:
       retries: 5
 
   # ---------------------------------------------------------------------------
-  # Redis — caching, rate-limiting, future RQ broker
+  # Redis - cache, rate limiting, RQ broker
   # ---------------------------------------------------------------------------
   redis:
     image: redis:7-alpine
@@ -64,37 +96,14 @@ services:
       retries: 5
 
   # ---------------------------------------------------------------------------
-  # FastAPI application
+  # FastAPI application (enqueues ingestion jobs onto Redis via TASK_WORKER=rq)
   # ---------------------------------------------------------------------------
   app:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    restart: unless-stopped
+    <<: *app-base
     ports:
       - "8000:8000"
     volumes:
       - upload_data:/app/storage/uploads
-    env_file:
-      - ../.env
-    environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      QDRANT_HOST: qdrant
-      QDRANT_PORT: 6333
-      REDIS_URL: redis://redis:6379/0
-      REDIS_ENABLED: "true"
-      CACHE_ENABLED: "true"
-      RATE_LIMIT_ENABLED: "true"
-      TASK_WORKER: pool
-      APP_ENV: production
-    depends_on:
-      postgres:
-        condition: service_healthy
-      qdrant:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"]
       interval: 10s
@@ -103,26 +112,19 @@ services:
       retries: 3
 
   # ---------------------------------------------------------------------------
-  # RQ Worker — separate process for background document ingestion
+  # RQ worker - consumes ingestion jobs. Same image and config as `app`, so it
+  # reads the same uploads volume and talks to the same Redis/Qdrant/Postgres.
+  # The image HEALTHCHECK probes HTTP on :8000, which the worker does not serve,
+  # so it is disabled here; `restart: unless-stopped` handles crashes.
   # ---------------------------------------------------------------------------
   rq-worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    restart: unless-stopped
+    <<: *app-base
     command: >
       python -c "from src.workers.rq_worker import run_rq_worker; run_rq_worker()"
-    env_file:
-      - ../.env
-    environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      QDRANT_HOST: qdrant
-      QDRANT_PORT: 6333
-      REDIS_URL: redis://redis:6379/0
-      REDIS_ENABLED: "true"
-      TASK_WORKER: rq
-      APP_ENV: production
+    volumes:
+      - upload_data:/app/storage/uploads
+    healthcheck:
+      disable: true
     depends_on:
       postgres:
         condition: service_healthy
@@ -134,7 +136,7 @@ services:
         condition: service_healthy
 
   # ---------------------------------------------------------------------------
-  # Frontend — Next.js SPA
+  # Frontend - Next.js SPA
   # ---------------------------------------------------------------------------
   frontend:
     build:

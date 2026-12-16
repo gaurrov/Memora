@@ -64,20 +64,20 @@ ALLOWED_CONTENT_TYPES: dict[FileType, set[str]] = {
     FileType.CSV: {"text/csv", "application/csv", "text/plain", "application/octet-stream"},
 }
 
-# Magic bytes for file-type validation (first N bytes of a file).
-# Used as a defense-in-depth check alongside extension + MIME type to
-# catch mismatched/spoofed Content-Type headers or renamed extensions.
+# Binary types with reliable signatures. A file declared as one of these
+# MUST start with its signature; a file detected as one of these is
+# rejected for any other declared type. Text-based types (TXT, Markdown,
+# HTML, CSV) have no signature and are validated by content heuristics.
 MAGIC_BYTES: dict[FileType, list[bytes]] = {
     FileType.PDF: [b"%PDF"],
     FileType.DOCX: [b"PK\x03\x04"],
-    FileType.TXT: [],  # text/plain has no reliable magic bytes
-    FileType.MARKDOWN: [],  # plain text, no magic bytes
-    FileType.HTML: [b"<!DOCTYPE", b"<html", b"<!doctype", b"<HTML"],
-    FileType.CSV: [],  # plain text, no magic bytes
 }
 
-# Maximum number of bytes to read for magic-byte detection.
-MAGIC_BYTES_READ_SIZE = 8
+# Plain-text types that must not contain NUL bytes in their head.
+TEXT_TYPES: frozenset[FileType] = frozenset({FileType.TXT, FileType.MARKDOWN, FileType.CSV})
+
+# Bytes read from the head of an upload for signature/NUL sniffing.
+MAGIC_BYTES_READ_SIZE = 1024
 
 # Ingestion pipeline status labels (for structured logging).
 PIPELINE_STEPS = [

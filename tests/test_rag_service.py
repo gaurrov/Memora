@@ -1179,6 +1179,30 @@ class TestDocumentRouteUsesQdrant:
 # Three routing cases — CHAT vs DOCUMENT+no-chunks vs DOCUMENT+chunks
 # ---------------------------------------------------------------------------
 
+class TestHistoryAwareRouting:
+    def test_followup_after_document_answer_routes_to_document(self, db, vector_repo):
+        """A short non-question follow-up after a grounded answer must hit retrieval."""
+        texts = [
+            "Step one is to drain the node. Step two is to patch the kernel.",
+            "what does my document say about patching the kernel?",
+            "and the second step?",
+        ]
+        embedder = LexicalEmbedder(texts)
+        user_id = uuid.uuid4()
+        _seed_document(vector_repo, embedder, user_id, uuid.uuid4(), "runbook.txt", texts[0])
+        llm = FakeLLM(answer="Step two is to patch the kernel.")
+        rag = _build_rag(db, vector_repo, embedder, llm, query_router=QueryRouter())
+
+        first = rag.answer(texts[1], user_id)
+        assert len(vector_repo.search_calls) == 1
+
+        followup = rag.answer(texts[2], user_id, conversation_id=first.conversation_id)
+
+        assert len(vector_repo.search_calls) == 2
+        assert followup.refused is False
+        assert len(followup.sources) == 1
+
+
 class TestThreeRoutingCases:
     """Demonstrates the three distinct outcomes of the hybrid router.
 

@@ -50,9 +50,14 @@ class DocumentService:
 
         document_id = uuid.uuid4()
         storage_path = build_storage_path(user_id, document_id, file.filename)
-        bytes_written = await save_upload_file(file, storage_path)
-
-        validate_magic_bytes(storage_path, file_type)
+        try:
+            bytes_written = await save_upload_file(file, storage_path)
+            validate_magic_bytes(storage_path, file_type)
+        except Exception:
+            # Remove the whole {user_id}/{document_id}/ directory, not just the
+            # file: save_upload_file only unlinks the file it wrote.
+            delete_document_directory(user_id=user_id, document_id=document_id)
+            raise
 
         document = Document(
             id=document_id,

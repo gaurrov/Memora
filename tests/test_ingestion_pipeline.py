@@ -140,6 +140,28 @@ class TestIngestionPipelineErrors:
         assert doc.processing_status == ProcessingStatus.FAILED
         assert doc.error_message is not None
 
+    def test_no_chunks_sets_failed_status_with_message(self, db, doc_repository, mock_vector_repository, mock_embedding_service):
+        _TEST_DIR.mkdir(parents=True, exist_ok=True)
+        test_file = _TEST_DIR / f"nochunks_{uuid.uuid4().hex[:8]}.txt"
+        test_file.write_text("Some text that the splitter will discard. " * 5)
+        doc = _create_document(db, file_path=str(test_file))
+        splitter = MagicMock(spec=TextSplitterService)
+        splitter.split_pages.return_value = []
+        service = IngestionService(
+            document_repository=doc_repository,
+            vector_repository=mock_vector_repository,
+            embedding_service=mock_embedding_service,
+            text_splitter=splitter,
+        )
+
+        service.process_document(doc)
+
+        db.refresh(doc)
+        assert doc.processing_status == ProcessingStatus.FAILED
+        assert doc.chunk_count == 0
+        assert "no usable text chunks" in doc.error_message
+        mock_vector_repository.upsert_chunks.assert_not_called()
+
     def test_status_transitions_pending_to_processing_to_completed(self, db, ingestion_service):
         _TEST_DIR.mkdir(parents=True, exist_ok=True)
         test_file = _TEST_DIR / f"transitions_{uuid.uuid4().hex[:8]}.txt"
@@ -190,3 +212,27 @@ class TestProcessDocumentTask:
         ):
             process_document_task(fake_id)
             mock_build.assert_not_called()
+
+    @pytest.mark.parametrize("failing_target", ["get_qdrant_client", "ensure_collection"])
+    def test_setup_failure_marks_document_failed(self, db, failing_target):
+        from src.services.ingestion_service import process_document_task
+
+        _TEST_DIR.mkdir(parents=True, exist_ok=True)
+        test_file = _TEST_DIR / f"setup_{uuid.uuid4().hex[:8]}.txt"
+        test_file.write_text("Content for setup failure. " * 10)
+        doc = _create_document(db, file_path=str(test_file))
+        unreachable = ConnectionError("qdrant unreachable")
+
+        with (
+            patch("src.services.ingestion_service.SessionLocal", return_value=db),
+            patch("src.services.ingestion_service.get_qdrant_client", return_value=MagicMock()),
+            patch("src.services.ingestion_service.ensure_collection"),
+            patch(f"src.services.ingestion_service.{failing_target}", side_effect=unreachable),
+        ):
+            process_document_task(doc.id)
+
+        # process_document_task closes the shared session, so re-fetch by id.
+        row = db.get(Document, doc.id)
+        assert row.processing_status == ProcessingStatus.FAILED
+        assert row.chunk_count == 0
+        assert "qdrant unreachable" in row.error_message

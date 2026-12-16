@@ -58,8 +58,9 @@ def _get_model() -> SentenceTransformer:
 
 
 def clear_model_cache() -> None:
-    """Drop the cached model so the next call reloads it (used in tests)."""
+    """Drop the cached model and shared L1 vectors (used in tests)."""
     _get_model.cache_clear()
+    _shared_cache.clear()
 
 
 def _embedding_cache_key(text: str) -> str:
@@ -103,6 +104,12 @@ class _LRUCache:
         return len(self._data)
 
 
+# L1 cache and encode lock shared by every default-model EmbeddingService, so
+# per-request instances reuse vectors and serialize encode() on the singleton.
+_shared_cache = _LRUCache(max(settings.EMBEDDING_CACHE_SIZE, 1))
+_shared_encode_lock = threading.Lock()
+
+
 class EmbeddingService:
     QUERY_INSTRUCTION = QUERY_INSTRUCTION
 
@@ -126,8 +133,14 @@ class EmbeddingService:
                 default is used only if EMBEDDING_REDIS_CACHE_ENABLED.
         """
         self._model = model
-        self._encode_lock = threading.Lock()
-        self._cache = _LRUCache(max(cache_size or settings.EMBEDDING_CACHE_SIZE, 1))
+        # Injected models (tests) get private state so fakes never share vectors.
+        shared = model is None and cache_size is None
+        self._encode_lock = _shared_encode_lock if shared else threading.Lock()
+        self._cache = (
+            _shared_cache
+            if shared
+            else _LRUCache(max(cache_size or settings.EMBEDDING_CACHE_SIZE, 1))
+        )
         self._l2_cache = l2_cache
         if self._l2_cache is None and settings.EMBEDDING_REDIS_CACHE_ENABLED:
             from src.core.redis_client import get_cache

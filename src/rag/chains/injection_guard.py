@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from src.core.config import settings
-from src.core.exceptions import PromptInjectionException
+from src.core.exceptions import InvalidQuestionException, PromptInjectionException
 
 logger = logging.getLogger("second_brain.injection_guard")
 
@@ -135,13 +135,13 @@ class PromptInjectionGuard:
         Validate and sanitize a user question BEFORE any retrieval.
 
         Raises:
-            ValueError: if the question is empty after cleaning.
+            InvalidQuestionException: if the question is empty after cleaning.
             PromptInjectionException: if the question contains a
                 high-severity injection pattern.
         """
         cleaned = self.clean_question(question)
         if not cleaned:
-            raise ValueError("Question cannot be empty.")
+            raise InvalidQuestionException()
 
         match = self.scan(cleaned)
         if match is not None and match.severity is InjectionSeverity.HIGH:

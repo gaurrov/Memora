@@ -238,23 +238,8 @@ class RAGService:
                 )
 
         # 9. Persist the exchange (user + assistant messages).
-        conversation = self._ensure_conversation(conversation, cleaned, user_id)
-        user_message = self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.USER,
-                content=cleaned,
-            )
-        )
-        assistant_message = self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.ASSISTANT,
-                content=answer,
-                retrieval_metadata=self._serialize_sources(sources),
-            )
+        conversation, user_message, assistant_message = self._persist_exchange(
+            conversation, cleaned, answer, sources, user_id
         )
 
         logger.info(
@@ -293,23 +278,8 @@ class RAGService:
             user_id, conversation.id if conversation else None,
         )
 
-        conversation = self._ensure_conversation(conversation, cleaned, user_id)
-        user_message = self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.USER,
-                content=cleaned,
-            )
-        )
-        assistant_message = self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.ASSISTANT,
-                content=answer,
-                retrieval_metadata=None,
-            )
+        conversation, user_message, assistant_message = self._persist_exchange(
+            conversation, cleaned, answer, None, user_id
         )
 
         return RAGResult(
@@ -354,24 +324,7 @@ class RAGService:
             user_id, conversation.id if conversation else None,
         )
 
-        conversation = self._ensure_conversation(conversation, cleaned, user_id)
-        self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.USER,
-                content=cleaned,
-            )
-        )
-        self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.ASSISTANT,
-                content=answer,
-                retrieval_metadata=None,
-            )
-        )
+        self._persist_exchange(conversation, cleaned, answer, None, user_id)
 
         yield {"type": "sources", "sources": []}
 
@@ -503,23 +456,8 @@ class RAGService:
                 )
 
         # 7. Persist the exchange.
-        conversation = self._ensure_conversation(conversation, cleaned, user_id)
-        user_message = self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.USER,
-                content=cleaned,
-            )
-        )
-        assistant_message = self.message_repository.create(
-            Message(
-                conversation_id=conversation.id,
-                user_id=user_id,
-                role=MessageRole.ASSISTANT,
-                content=answer,
-                retrieval_metadata=self._serialize_sources(sources),
-            )
+        conversation, user_message, assistant_message = self._persist_exchange(
+            conversation, cleaned, answer, sources, user_id
         )
 
         logger.info(
@@ -560,6 +498,35 @@ class RAGService:
             raise ConversationNotFoundException()
         return conversation
 
+    def _persist_exchange(
+        self,
+        conversation: Conversation | None,
+        cleaned: str,
+        answer: str,
+        sources: Sequence[SourceRef] | None,
+        user_id: uuid.UUID,
+    ) -> tuple[Conversation, Message, Message]:
+        """Persist the user + assistant messages; ``sources=None`` stores no provenance."""
+        conversation = self._ensure_conversation(conversation, cleaned, user_id)
+        user_message = self.message_repository.create(
+            Message(
+                conversation_id=conversation.id,
+                user_id=user_id,
+                role=MessageRole.USER,
+                content=cleaned,
+            )
+        )
+        assistant_message = self.message_repository.create(
+            Message(
+                conversation_id=conversation.id,
+                user_id=user_id,
+                role=MessageRole.ASSISTANT,
+                content=answer,
+                retrieval_metadata=self._serialize_sources(sources or []),
+            )
+        )
+        return conversation, user_message, assistant_message
+
     def _ensure_conversation(
         self,
         conversation: Conversation | None,
@@ -582,7 +549,11 @@ class RAGService:
             conversation.id, user_id, limit=self.history_limit, offset=0
         )
         history = [
-            HistoryItem(role=message.role.value, content=message.content)
+            HistoryItem(
+                role=message.role.value,
+                content=message.content,
+                retrieval_metadata=message.retrieval_metadata,
+            )
             for message in messages
         ]
         return self._truncate_history(history)
