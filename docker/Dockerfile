@@ -6,7 +6,7 @@
 # ---------------------------------------------------------------------------
 
 # ---- builder ----
-FROM python:3.11-slim AS builder
+FROM python:3.15-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential libpq-dev \
@@ -21,7 +21,7 @@ RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
 # ---- runtime ----
-FROM python:3.11-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 curl \
