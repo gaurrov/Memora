@@ -129,7 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -167,7 +167,7 @@ jobs:
           uvx --from "pip-audit==$PIP_AUDIT_VERSION" pip-audit \
             -r "$RUNNER_TEMP/locked.txt" --no-deps --disable-pip --strict "${args[@]}"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
 
